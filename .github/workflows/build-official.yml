@@ -1,10 +1,13 @@
-name: Build Windows portable (zh-CN) · official upstream
+name: Build Windows portable + macOS (zh-CN) · official upstream
 
-# 默认发版工作流:跟随 zed-industries/zed 官方发布,在 CI 里打上汉化和便携化补丁后出包。
+# 默认发版工作流:跟随 zed-industries/zed 官方发布,在 CI 里打上汉化补丁后出包:
+#   - Windows:便携版(汉化 + 便携化补丁),单文件 exe / ZIP / 安装包
+#   - macOS(Apple Silicon):标准 Zed.app + DMG(仅汉化,不含便携化补丁)
 #
 # 版本跟随链: zed-industries/zed(官方) -> LI-NA/zed-i18n(官方源码 + AI 翻译,0~1 天跟进)
 #           -> 本仓库(checkout 官方源码 -> 嵌入 zh-CN 语言包并注入语言设置
-#              -> 便携补丁 -> cargo build)
+#              -> Windows: 便携补丁 -> cargo build
+#              -> macOS:   官方 script/bundle-mac 打包)
 #
 # 采用 zed-i18n 的 universal 模式:语言包在运行时加载,设置里的"显示语言"
 # 可在 跟随系统 / English / 简体中文 之间切换。构建时会裁剪
@@ -13,6 +16,16 @@ name: Build Windows portable (zh-CN) · official upstream
 # zed-i18n 是独立汉化工具集(非 fork):它的 release tag vX.Y.Z-i18n.N 表示
 # "官方 vX.Y.Z 的翻译已就绪"。apply 时翻译与源码逐字节精确匹配,任何漂移都会
 # 硬失败,不会悄悄产出半汉化构建。
+#
+# 作业结构(resolve 的输出保证两个平台构建的是同一个官方 tag + 同一份翻译):
+#
+#   resolve ─┬─> build-windows ─┐
+#             └─> build-macos ──┴─> release ──> record
+#
+#   - release:Windows 产物是发版前提;macOS 成功则一并发布,
+#              失败不影响 Windows 发版
+#   - record :两个平台都成功才回写 latest_build.txt。macOS 失败时不回写,
+#              下一次定时检查会自动重试,直到该版本的 macOS 包补齐
 #
 # 手动兜底:若 zed-i18n 停止维护,可改用 build.yml(跟随 zed-ZH_CN fork,手动触发)。
 
@@ -33,7 +46,8 @@ on:
 permissions:
   contents: write # 创建 Release 和回写 latest_build.txt
 
-# 定时任务可能重叠,排队而不取消(避免白白浪费几小时编译)
+# 定时任务可能重叠,排队而不取消(避免白白浪费几小时编译)。
+# group 名沿用拆分 macOS 之前的旧名,保证与仍在运行中的旧版工作流互斥
 concurrency:
   group: build-windows-portable-official
   cancel-in-progress: false
@@ -41,35 +55,23 @@ concurrency:
 env:
   I18N_REPO: 'LI-NA/zed-i18n'
   OFFICIAL_REPO: 'zed-industries/zed'
-  # 缩短 cargo 路径,规避 Windows 260 字符路径限制(zed 依赖树很深)
-  CARGO_HOME: 'C:\c'
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
-  # 仅静态链接 CRT:单文件 exe 不依赖 VC 运行库。
-  # 优化级别 / LTO / codegen-units 不在这里覆盖,构建命令通过
-  # --config .cargo/bundle-config.toml 沿用官方发布配置(thin LTO 等),
-  # 体积与官方发布一致
-  RUSTFLAGS: '-C target-feature=+crt-static'
-  SCCACHE_DIR: 'C:\sccache'
-  SCCACHE_CACHE_SIZE: 8G
 
 jobs:
-  build:
-    name: Build Zed zh-CN portable (official) for Windows
+  # 解析版本号并决定是否构建。两个平台共用同一份解析结果。
+  # 解析逻辑用 pwsh 编写,沿用原工作流的运行环境。
+  resolve:
+    name: Resolve upstream version (official)
     runs-on: windows-latest
-    timeout-minutes: 350 # 全量编译约 2~3 小时,上限设为 GitHub 托管机的最大值
+    outputs:
+      BUILD: ${{ steps.resolve.outputs.BUILD }}
+      I18N_TAG: ${{ steps.resolve.outputs.I18N_TAG }}
+      REF: ${{ steps.resolve.outputs.REF }}
+      TRACKED: ${{ steps.resolve.outputs.TRACKED }}
+      ZED_VERSION: ${{ steps.pin.outputs.ZED_VERSION }}
+      ZED_COMMIT: ${{ steps.pin.outputs.ZED_COMMIT }}
     steps:
-      # zed 仓库有约 240 个符号链接且路径很深,必须先开长路径和开发者模式,
-      # 否则 checkout 或编译会失败(zed 官方 CI 的已验证做法)
-      - name: Configure Windows (long paths, dev mode, symlinks)
-        shell: pwsh
-        run: |
-          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
-          New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -Value 1 -PropertyType DWORD -Force | Out-Null
-          git config --system core.longpaths true
-          git config --system core.symlinks true
-          New-Item -ItemType Directory -Path $env:CARGO_HOME -Force | Out-Null
-
       - name: Checkout this repository
         uses: actions/checkout@v4
 
@@ -172,25 +174,60 @@ jobs:
           if ($zedCommit) { Add-Content -Path $env:GITHUB_OUTPUT -Value "ZED_COMMIT=$zedCommit" }
           Write-Host "zed-i18n pins zed $zedVersion @ $zedCommit"
 
+  build-windows:
+    name: Build Zed zh-CN portable (official) for Windows
+    needs: resolve
+    if: needs.resolve.outputs.BUILD == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 350 # 全量编译约 2~3 小时,上限设为 GitHub 托管机的最大值
+    env:
+      # 缩短 cargo 路径,规避 Windows 260 字符路径限制(zed 依赖树很深)
+      CARGO_HOME: 'C:\c'
+      # 仅静态链接 CRT:单文件 exe 不依赖 VC 运行库。
+      # 优化级别 / LTO / codegen-units 不在这里覆盖,构建命令通过
+      # --config .cargo/bundle-config.toml 沿用官方发布配置(thin LTO 等),
+      # 体积与官方发布一致
+      RUSTFLAGS: '-C target-feature=+crt-static'
+      SCCACHE_DIR: 'C:\sccache'
+      SCCACHE_CACHE_SIZE: 8G
+    steps:
+      # zed 仓库有约 240 个符号链接且路径很深,必须先开长路径和开发者模式,
+      # 否则 checkout 或编译会失败(zed 官方 CI 的已验证做法)
+      - name: Configure Windows (long paths, dev mode, symlinks)
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -Value 1 -PropertyType DWORD -Force | Out-Null
+          git config --system core.longpaths true
+          git config --system core.symlinks true
+          New-Item -ItemType Directory -Path $env:CARGO_HOME -Force | Out-Null
+
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout zed-i18n toolkit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.I18N_REPO }}
+          ref: ${{ needs.resolve.outputs.I18N_TAG }}
+          path: i18n
+
       # 检出位置 i18n/.cache/zed/<version> 正是 zed-i18n 工具集期望的
       # checkout 路径(config 的 cache_dir + zed_version),无需再跑 fetch-zed。
       # 优先用 config 锁定的 commit,与 zed-i18n 的翻译清单严格一致。
       - name: Checkout official zed source
-        if: steps.resolve.outputs.BUILD == 'true'
         uses: actions/checkout@v4
         with:
           repository: ${{ env.OFFICIAL_REPO }}
-          ref: ${{ steps.pin.outputs.ZED_COMMIT || steps.pin.outputs.ZED_VERSION }}
-          path: i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}
+          ref: ${{ needs.resolve.outputs.ZED_COMMIT || needs.resolve.outputs.ZED_VERSION }}
+          path: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
 
       - name: Set up Python (portable patch)
-        if: steps.resolve.outputs.BUILD == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.x'
 
       - name: Set up uv
-        if: steps.resolve.outputs.BUILD == 'true'
         # SHA 与 zed-i18n 上游发布工作流使用的版本一致
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -200,63 +237,55 @@ jobs:
       # config/locales.toml 裁剪为中文 + 英文,其余语言不打包、也不出现在
       # 设置的"显示语言"下拉框中;源语言 en-US 始终保留(英文回退)。
       - name: Restrict bundled locales to zh-CN and English
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
         working-directory: i18n
         run: python ../scripts/limit_i18n_locales.py config/locales.toml --keep en-US,zh-CN
 
       - name: Generate runtime locale bundles (zed-i18n)
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
         working-directory: i18n
         run: |
           uv python install 3.12
-          uv run zed-i18n generate-runtime-bundles --zed-root ".cache/zed/${{ steps.pin.outputs.ZED_VERSION }}"
+          uv run zed-i18n generate-runtime-bundles --zed-root ".cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}"
 
       # 注入 localization crate、ui_locale 设置项和语言下拉框
       - name: Apply universal localization (zed-i18n)
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
         working-directory: i18n
-        run: uv run zed-i18n apply-universal --zed-root ".cache/zed/${{ steps.pin.outputs.ZED_VERSION }}"
+        run: uv run zed-i18n apply-universal --zed-root ".cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}"
 
       - name: Apply portable-data-dir patch
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
-        run: python scripts/apply_portable_patch.py "i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}" --seed-settings seed/settings-official.json
+        run: python scripts/apply_portable_patch.py "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}" --seed-settings seed/settings-official.json
 
       # 发布渠道会被 include_str! 编译进二进制,必须在 cargo build 之前写入;
       # 与官方 stable 发布保持一致
       - name: Set release channel
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
-        run: Set-Content -Path "i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}\crates\zed\RELEASE_CHANNEL" -Value 'stable' -NoNewline
+        run: Set-Content -Path "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\crates\zed\RELEASE_CHANNEL" -Value 'stable' -NoNewline
 
       # 按源码树里的 rust-toolchain.toml 安装工具链(避免版本不匹配)
       - name: Install Rust toolchain
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
-        working-directory: i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}
+        working-directory: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
         run: rustup show
 
       # 缓存 crate 源码和 sccache 编译缓存(不缓存 target 目录,超出 GitHub 10GB 缓存配额);
       # key 按官方版本号区分,换版本后 fallback 到 restore-keys 恢复旧缓存,增量编译。
       # 最后回退到 zed-win-build-(旧 build.yml 工作流的缓存),首建可以热启动
       - name: Cache cargo registry and sccache
-        if: steps.resolve.outputs.BUILD == 'true'
         uses: actions/cache@v4
         with:
           path: |
             C:\c\registry
             C:\c\git
             C:\sccache
-          key: zed-win-official-${{ steps.pin.outputs.ZED_VERSION }}
+          key: zed-win-official-${{ needs.resolve.outputs.ZED_VERSION }}
           restore-keys: |
             zed-win-official-
             zed-win-build-
 
       - name: Install sccache
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
@@ -270,7 +299,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: Start sccache server
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
         run: |
           Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER=sccache'
@@ -278,9 +306,8 @@ jobs:
           sccache --show-stats
 
       - name: Build Zed
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
-        working-directory: i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}
+        working-directory: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
         # --config .cargo/bundle-config.toml = 官方打包同款优化配置
         # (thin LTO + codegen-units=1 等),编译时间比关 LTO 长约半小时到一小时,
         # 换取与官方一致的二进制体积
@@ -289,10 +316,9 @@ jobs:
       # zed 没有 --version 参数(disable_version_flag),
       # --printenv 是 main() 里的提前返回分支,可无窗口快速退出,适合冒烟
       - name: Smoke test
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
         run: |
-          $exe = (Resolve-Path 'i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}\target\release\zed.exe').Path
+          $exe = (Resolve-Path 'i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\target\release\zed.exe').Path
           Write-Host "zed.exe size: $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MB"
           $p = Start-Process -FilePath $exe -ArgumentList '--printenv' -PassThru
           if (-not $p.WaitForExit(90000)) {
@@ -306,13 +332,12 @@ jobs:
           }
           Write-Host 'Smoke test passed.'
 
+      # 产物交给 release 作业统一发版;Release 说明也在那边按实际产物生成
       - name: Package artifacts
-        if: steps.resolve.outputs.BUILD == 'true'
         id: package
         shell: pwsh
         run: |
-          $ref = '${{ steps.resolve.outputs.REF }}'
-          $i18nTag = '${{ steps.resolve.outputs.I18N_TAG }}'
+          $ref = '${{ needs.resolve.outputs.REF }}'
           $ver = $ref.TrimStart('v')
           $tag = $ref -replace '[^a-zA-Z0-9._-]', '-'
           Add-Content -Path $env:GITHUB_OUTPUT -Value "VERSION=$ver"
@@ -320,11 +345,11 @@ jobs:
 
           # --- 单文件版:一个 exe,首次启动自动在同级创建 data\ ---
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item 'i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}\target\release\zed.exe' "dist\Zed-zhCN-$ver-portable-x64.exe"
+          Copy-Item 'i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\target\release\zed.exe' "dist\Zed-zhCN-$ver-portable-x64.exe"
 
           # --- ZIP 版:exe + 预置配置的 data\,解压即用 ---
           New-Item -ItemType Directory -Force -Path 'dist\zip\data\config' | Out-Null
-          Copy-Item 'i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}\target\release\zed.exe' 'dist\zip\zed.exe'
+          Copy-Item 'i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\target\release\zed.exe' 'dist\zip\zed.exe'
           Copy-Item 'seed\settings-official.json' 'dist\zip\data\config\settings.json'
           Copy-Item 'seed\USAGE.txt' 'dist\zip\'
           # 7z 的 deflate(-mx=9)压缩率明显优于 PowerShell 的 Compress-Archive,
@@ -339,84 +364,439 @@ jobs:
             "$hash  $($_.Name)" | Out-File -FilePath "$($_.FullName).sha256" -Encoding ascii -NoNewline
           }
 
-          # --- Release 说明 ---
-          @"
-          # Zed 汉化便携版 ``$ref``
-
-          - 官方源码:[zed-industries/zed](https://github.com/zed-industries/zed) @ ``$ref``(纯官方 tag,非 fork)
-          - 汉化:[LI-NA/zed-i18n](https://github.com/LI-NA/zed-i18n) @ ``$i18nTag``(简体中文运行时语言包;AI 翻译,可能存在少量误译)
-          - 便携化:所有用户数据(配置/扩展/数据库/日志)保存在 zed.exe 同级的 ``data`` 文件夹,删除 data 即重置,拷贝整个文件夹即迁移;exe 所在目录不可写时自动回退系统默认目录
-          - 界面语言:默认简体中文(``ui_locale: zh-CN``),可在设置中切换为 English 或跟随系统;仅内置中文与英文两种语言包
-          - 自动更新:已禁用,升级请到本仓库 Releases 下载新版本覆盖
-
-          | 文件 | 说明 |
-          | --- | --- |
-          | ``Zed-zhCN-$ver-portable-x64.exe`` | 单文件版,下载后直接运行 |
-          | ``Zed-zhCN-$ver-portable-x64.zip`` | ZIP 版,解压后运行 zed.exe,自带预置中文配置 |
-          | ``Zed-zhCN-$ver-setup-x64.exe`` | 安装版,向导安装(默认用户目录,无需管理员权限),数据仍在安装目录的 ``data``,带卸载程序 |
-          | ``*.sha256`` | 校验和 |
-
-          > exe 未签名,首次运行如遇 SmartScreen 提示,选择"更多信息"→"仍要运行"。
-          > 本构建为社区非官方版本,基于 GPL-3.0 协议的 Zed 官方源码。
-          "@ | Out-File -FilePath 'dist\release-notes.md' -Encoding utf8
-
           Get-ChildItem 'dist' | Select-Object Name, @{ N = 'SizeMB'; E = { [math]::Round($_.Length / 1MB, 1) } }
 
       # 传统安装包:Inno Setup 向导安装(与 Zed 官方 zed.iss 同款技术)。
       # 默认装到 %LOCALAPPDATA%\Programs\Zed-zhCN(用户目录始终可写),
       # 数据仍由便携补丁放在安装目录的 data\;卸载时询问是否删除数据。
       - name: Build setup installer (Inno Setup)
-        if: steps.resolve.outputs.BUILD == 'true'
         shell: pwsh
         run: |
           & .\installer\build-installer.ps1 `
-            -ZedRoot "i18n/.cache/zed/${{ steps.pin.outputs.ZED_VERSION }}" `
+            -ZedRoot "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}" `
             -Version "${{ steps.package.outputs.VERSION }}" `
             -SeedSettings "seed/settings-official.json" `
             -DistDir "dist"
 
-      - name: Create GitHub release
-        if: steps.resolve.outputs.BUILD == 'true'
-        uses: softprops/action-gh-release@v2
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.resolve.outputs.REF }}
-          name: Zed 汉化便携版 ${{ steps.resolve.outputs.REF }}
-          body_path: dist/release-notes.md
-          files: |
-            dist/*.exe
-            dist/*.zip
-            dist/*.sha256
-          make_latest: true
-
-      # 只在"跟随最新 release"模式下回写;手动指定 i18n_tag 的构建不改版本记录
-      - name: Record built version
-        if: steps.resolve.outputs.BUILD == 'true' && steps.resolve.outputs.TRACKED == 'true'
-        shell: pwsh
-        run: |
-          '${{ steps.resolve.outputs.REF }}' | Out-File -FilePath .\latest_build.txt -Encoding ascii -NoNewline
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add latest_build.txt
-          if (git status --porcelain) {
-            git pull --rebase
-            git commit -m 'Built ${{ steps.resolve.outputs.REF }} (official upstream)'
-            git push
-          } else {
-            Write-Host 'latest_build.txt already up to date.'
-          }
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1 # 只需活到同一次运行里的 release 作业
 
       - name: Job summary
-        if: always() && steps.resolve.outputs.BUILD == 'true'
+        if: always()
         shell: pwsh
         run: |
           $summary = @"
-          ## 构建结果
+          ## 构建结果(Windows)
 
-          - 官方源码:zed-industries/zed @ ``${{ steps.resolve.outputs.REF }}``
-          - 汉化:LI-NA/zed-i18n @ ``${{ steps.resolve.outputs.I18N_TAG }}``
+          - 官方源码:zed-industries/zed @ ``${{ needs.resolve.outputs.REF }}``
+          - 汉化:LI-NA/zed-i18n @ ``${{ needs.resolve.outputs.I18N_TAG }}``
           - 产物:
           "@
           Get-ChildItem 'dist' -File -ErrorAction SilentlyContinue | ForEach-Object {
             $summary += "`n- ``$($_.Name)`` ($([math]::Round($_.Length / 1MB, 1)) MB)"
           }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+  # macOS(Apple Silicon):标准 Zed.app + DMG,只做汉化,不打便携化补丁
+  # (数据仍走系统默认目录 ~/Library/Application Support/Zed)。
+  # 打包复用官方 script/bundle-mac:cargo-bundle 组装 Zed.app、内嵌 git、
+  # adhoc 签名、hdiutil 生成带许可协议的 DMG —— 与官方发版同一条流程,
+  # 区别只在源码已被注入汉化。运行环境与 zed-i18n 官方发版保持一致。
+  build-macos:
+    name: Build Zed zh-CN (official) for macOS (Apple Silicon)
+    needs: resolve
+    if: needs.resolve.outputs.BUILD == 'true'
+    runs-on: macos-15 # arm64;镜像自带 Xcode 26.3
+    timeout-minutes: 350 # 全量编译约 2.5~3 小时(与 zed-i18n 发版同配置实测)
+    defaults:
+      run:
+        shell: bash
+    env:
+      # 官方 bundle-mac 要求 macOS SDK >= 26;镜像默认的 Xcode 是 16.4,
+      # 必须显式切到 26.3
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      # 沿用 zed-i18n 发版的做法,把 Cargo 并行任务数限制为 2
+      CARGO_BUILD_JOBS: 2
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      # 与 zed-i18n 发版一致:清掉 CoreSimulator 腾出磁盘空间
+      - name: Free disk space
+        run: |
+          sudo rm -rf /Library/Developer/CoreSimulator
+          df -h "$PWD"
+
+      - name: Checkout zed-i18n toolkit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.I18N_REPO }}
+          ref: ${{ needs.resolve.outputs.I18N_TAG }}
+          path: i18n
+
+      # 检出位置与 Windows 作业相同:zed-i18n 工具集期望的
+      # .cache/zed/<version>,优先用 config 锁定的 commit
+      - name: Checkout official zed source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.OFFICIAL_REPO }}
+          ref: ${{ needs.resolve.outputs.ZED_COMMIT || needs.resolve.outputs.ZED_VERSION }}
+          path: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
+
+      # 镜像默认 Xcode 不满足 bundle-mac 的 SDK >= 26 要求;
+      # 在这里提前校验,比编译两小时后才失败清楚得多
+      - name: Check macOS toolchain (Xcode 26.3, SDK >= 26)
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            echo "::error::$DEVELOPER_DIR 不存在,runner 镜像里的 Xcode 版本可能变了;更新 build-macos 作业的 DEVELOPER_DIR"
+            exit 1
+          fi
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR"
+          echo "macOS SDK: $sdk ($(xcrun --sdk macosx --show-sdk-path))"
+          if [ "${sdk%%.*}" -lt 26 ]; then
+            echo "::error::需要 macOS SDK >= 26,得到 $sdk"
+            exit 1
+          fi
+
+      - name: Set up Python (locale limiting)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Set up uv
+        # SHA 与 zed-i18n 上游发布工作流使用的版本一致
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        with:
+          enable-cache: true
+
+      # 与 Windows 作业相同:只打包中文 + 英文
+      - name: Restrict bundled locales to zh-CN and English
+        working-directory: i18n
+        run: python ../scripts/limit_i18n_locales.py config/locales.toml --keep en-US,zh-CN
+
+      - name: Generate runtime locale bundles (zed-i18n)
+        working-directory: i18n
+        run: |
+          uv python install 3.12
+          uv run zed-i18n generate-runtime-bundles --zed-root ".cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}"
+
+      - name: Apply universal localization (zed-i18n)
+        working-directory: i18n
+        run: uv run zed-i18n apply-universal --zed-root ".cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}"
+
+      # 官方 bundle-mac 会单独再编一遍 remote_server(SSH 远程开发的服务端;
+      # 特性集不同,共享 crate 几乎要重编一遍),而它并不进 DMG —— 远程开发时
+      # App 会按版本号从官方服务器下载。这里直接复用 zed-i18n 自己发版用的
+      # 补丁函数:去掉 remote_server 编译,并给 git 下载 / hdiutil 打包加重试。
+      # 该补丁与它锁定的官方 commit 配套测试过,上游脚本变动时会硬失败。
+      - name: Patch bundle-mac for CI (zed-i18n)
+        working-directory: i18n
+        env:
+          ZED_VERSION: ${{ needs.resolve.outputs.ZED_VERSION }}
+        run: |
+          uv run python - <<'EOF'
+          import os
+          from pathlib import Path
+
+          from tools.zed_i18n.ci_release import patch_remote_server_build
+
+          zed_root = Path(".cache/zed") / os.environ["ZED_VERSION"]
+          patch_remote_server_build(zed_root.resolve(), "macos")
+          print(f"patched {zed_root}/script/bundle-mac")
+          EOF
+          bash -n ".cache/zed/$ZED_VERSION/script/bundle-mac"
+
+      # 发布渠道会被 include_str! 编译进二进制,必须在 cargo build 之前写入;
+      # 与官方 stable 发布保持一致
+      - name: Set release channel
+        working-directory: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
+        run: printf 'stable' > crates/zed/RELEASE_CHANNEL
+
+      # 按源码树里的 rust-toolchain.toml 安装工具链(避免版本不匹配)
+      - name: Install Rust toolchain
+        working-directory: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
+        run: rustup show
+
+      # 只缓存 crate 源码:不缓存 target 目录,也不用 sccache,避免挤占仓库的
+      # 10GB 缓存配额(Windows 作业的 sccache 已占用大部分)和托管机的磁盘。
+      # key 按官方版本号区分,换版本后 fallback 到 restore-keys 复用旧缓存
+      - name: Locate cargo home
+        id: cargo
+        run: echo "home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.cargo.outputs.home }}/registry/index
+            ${{ steps.cargo.outputs.home }}/registry/cache
+            ${{ steps.cargo.outputs.home }}/git/db
+          key: zed-macos-official-${{ needs.resolve.outputs.ZED_VERSION }}
+          restore-keys: |
+            zed-macos-official-
+
+      # 官方 bundle-mac 末尾用 npm 的 dmg-license 给 DMG 附上许可协议
+      - name: Set up Node (dmg-license)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # 产物:target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+      - name: Build and bundle Zed (script/bundle-mac)
+        working-directory: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
+        run: bash script/bundle-mac aarch64-apple-darwin
+
+      # --printenv 是 main() 里的提前返回分支(同 Windows 冒烟);随后挂载 DMG,
+      # 校验签名完整、Bundle ID 与架构,并确认二进制里确实嵌入了 zh-CN 语言包
+      - name: Smoke test
+        env:
+          ZED_VERSION: ${{ needs.resolve.outputs.ZED_VERSION }}
+        run: |
+          out="i18n/.cache/zed/$ZED_VERSION/target/aarch64-apple-darwin/release"
+          bin="$out/zed"
+          dmg="$out/Zed-aarch64.dmg"
+          ls -lh "$bin" "$dmg"
+
+          # macOS 没有 timeout 命令,用 perl 自带的 alarm 限制 90 秒
+          perl -e 'alarm shift; exec @ARGV' 90 "$bin" --printenv > /dev/null
+          echo 'zed --printenv: OK'
+
+          mnt="$(mktemp -d)"
+          hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mnt" "$dmg"
+          app="$mnt/Zed.app"
+          codesign --verify --deep --verbose "$app"
+          id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+          arch="$(lipo -archs "$app/Contents/MacOS/zed")"
+          min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          echo "bundle: $id / $arch / macOS >= $min_os"
+          if [ "$id" != "dev.zed.Zed" ] || [ "$arch" != "arm64" ]; then
+            echo "::error::意外的 Bundle ID 或架构: $id / $arch"
+            exit 1
+          fi
+
+          # 语言包以原始 JSON 嵌入二进制(rust_embed),可直接检出
+          if ! grep -a -q '"bundle":"zh-CN.json"' "$app/Contents/MacOS/zed"; then
+            echo '::error::二进制里没有找到 zh-CN 语言包'
+            exit 1
+          fi
+          echo "embedded locale bundles: $(grep -a -o '"bundle":"[^"]*"' "$app/Contents/MacOS/zed" | sort -u | tr '\n' ' ')"
+          hdiutil detach -quiet "$mnt"
+          echo 'Smoke test passed.'
+
+      - name: Package artifacts
+        env:
+          REF: ${{ needs.resolve.outputs.REF }}
+          ZED_VERSION: ${{ needs.resolve.outputs.ZED_VERSION }}
+        run: |
+          ver="${REF#v}"
+          mkdir -p dist
+          cp "i18n/.cache/zed/$ZED_VERSION/target/aarch64-apple-darwin/release/Zed-aarch64.dmg" "dist/Zed-zhCN-$ver-macos-arm64.dmg"
+
+          # --- SHA256 校验和(与 Windows 产物同格式:小写哈希 + 两个空格 + 文件名) ---
+          for f in dist/*.dmg; do
+            printf '%s  %s' "$(shasum -a 256 "$f" | cut -d ' ' -f1)" "$(basename "$f")" > "$f.sha256"
+          done
+
+          ls -lh dist
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1 # 只需活到同一次运行里的 release 作业
+
+      - name: Job summary
+        if: always()
+        env:
+          REF: ${{ needs.resolve.outputs.REF }}
+          I18N_TAG: ${{ needs.resolve.outputs.I18N_TAG }}
+        run: |
+          {
+            echo "## 构建结果(macOS)"
+            echo
+            echo "- 官方源码:zed-industries/zed @ \`${REF}\`"
+            echo "- 汉化:LI-NA/zed-i18n @ \`${I18N_TAG}\`"
+            echo "- 产物:"
+            for f in dist/*; do
+              [ -f "$f" ] || continue
+              echo "- \`$(basename "$f")\` ($(( $(stat -f %z "$f") / 1000000 )) MB)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 两个平台都结束后统一发版:Windows 产物是发版前提(本仓库以 Windows 便携版
+  # 为主),macOS 成功则一并发布。macOS 失败不影响 Windows 发版;此时 record
+  # 不会回写版本记录,下一次定时检查会自动重试,直到 macOS 包补齐。
+  release:
+    name: Publish GitHub release
+    needs: [resolve, build-windows, build-macos]
+    # !cancelled():即使 macOS 作业失败也继续(只要没被手动取消)
+    if: ${{ !cancelled() && needs.build-windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      COMPLETE: ${{ needs.build-macos.result == 'success' }}
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: dist
+
+      - name: Download macOS artifacts
+        if: needs.build-macos.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-macos
+          path: dist
+
+      # Release 说明按实际拿到的产物生成:macOS 作业失败时不会提到 DMG
+      - name: Write release notes
+        env:
+          REF: ${{ needs.resolve.outputs.REF }}
+          I18N_TAG: ${{ needs.resolve.outputs.I18N_TAG }}
+        run: |
+          ver="${REF#v}"
+          dmg="Zed-zhCN-$ver-macos-arm64.dmg"
+          setup="Zed-zhCN-$ver-setup-x64.exe"
+          # Windows 产物是发版前提;macOS 的 DMG 允许缺席(那次构建失败)
+          if [ ! -f "dist/Zed-zhCN-$ver-portable-x64.exe" ]; then
+            echo "::error::dist/ 里没有 Windows 产物,拒绝发版"
+            exit 1
+          fi
+          has_dmg=no
+          [ -f "dist/$dmg" ] && has_dmg=yes
+
+          {
+            cat <<EOF
+          # Zed 汉化版 \`$REF\`
+
+          - 官方源码:[zed-industries/zed](https://github.com/zed-industries/zed) @ \`$REF\`(纯官方 tag,非 fork)
+          - 汉化:[LI-NA/zed-i18n](https://github.com/LI-NA/zed-i18n) @ \`$I18N_TAG\`(简体中文运行时语言包;AI 翻译,可能存在少量误译)
+
+          ## Windows(便携版)
+
+          - 便携化:所有用户数据(配置/扩展/数据库/日志)保存在 zed.exe 同级的 \`data\` 文件夹,删除 data 即重置,拷贝整个文件夹即迁移;exe 所在目录不可写时自动回退系统默认目录
+          - 界面语言:默认简体中文(\`ui_locale: zh-CN\`),可在设置中切换为 English 或跟随系统;仅内置中文与英文两种语言包
+          - 自动更新:已禁用,升级请到本仓库 Releases 下载新版本覆盖
+          EOF
+
+            if [ "$has_dmg" = yes ]; then
+              cat <<EOF
+
+          ## macOS(Apple Silicon)
+
+          - 标准 \`Zed.app\`,打开 DMG 后拖入"应用程序"即可;**不含便携化补丁**,配置等数据保存在系统默认位置 \`~/Library/Application Support/Zed\`
+          - 界面语言:首次启动跟随系统语言(中文系统即显示中文);其他语言的系统请在设置中搜索"Display Language / 显示语言"切换为"简体中文"。仅内置中文与英文两种语言包
+          - 自动更新:**默认开启**,官方发布新版本后会被替换为英文官方版;想保留汉化请在 \`settings.json\` 中设置 \`"auto_update": false\`,并回本仓库 Releases 手动升级
+          EOF
+            fi
+
+            cat <<EOF
+
+          | 文件 | 说明 |
+          | --- | --- |
+          | \`Zed-zhCN-$ver-portable-x64.exe\` | Windows 单文件版,下载后直接运行 |
+          | \`Zed-zhCN-$ver-portable-x64.zip\` | Windows ZIP 版,解压后运行 zed.exe,自带预置中文配置 |
+          EOF
+            if [ -f "dist/$setup" ]; then
+              echo "| \`$setup\` | Windows 安装版,向导安装(默认用户目录,无需管理员权限),数据仍在安装目录的 \`data\`,带卸载程序 |"
+            fi
+            if [ "$has_dmg" = yes ]; then
+              echo "| \`$dmg\` | macOS Apple Silicon 版,打开后将 Zed 拖入\"应用程序\" |"
+            fi
+            cat <<EOF
+          | \`*.sha256\` | 校验和 |
+
+          > exe 未签名,首次运行如遇 SmartScreen 提示,选择"更多信息"→"仍要运行"。
+          EOF
+            if [ "$has_dmg" = yes ]; then
+              cat <<EOF
+          > macOS 版未签名(adhoc 签名),首次打开若提示"无法验证开发者",右键 Zed.app 选"打开",或在"系统设置 → 隐私与安全性"里点"仍要打开"。
+          EOF
+            fi
+            cat <<EOF
+          > 本构建为社区非官方版本,基于 GPL-3.0 协议的 Zed 官方源码。
+          EOF
+          } > "dist/release-notes.md"
+
+          cat "dist/release-notes.md"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.REF }}
+          name: Zed 汉化版 ${{ needs.resolve.outputs.REF }}
+          body_path: dist/release-notes.md
+          # 不要开 fail_on_unmatched_files:macOS 失败时 dist/*.dmg 匹配不到任何文件,
+          # 那是预期情况;Windows 产物是否齐全已在上一步检查
+          files: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.dmg
+            dist/*.sha256
+          make_latest: true
+
+      - name: Job summary
+        if: always()
+        env:
+          REF: ${{ needs.resolve.outputs.REF }}
+          I18N_TAG: ${{ needs.resolve.outputs.I18N_TAG }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+        run: |
+          {
+            echo "## 发版结果 \`$REF\`"
+            echo
+            echo "- 官方源码:zed-industries/zed @ \`${REF}\`"
+            echo "- 汉化:LI-NA/zed-i18n @ \`${I18N_TAG}\`"
+            echo "- macOS 作业:${MACOS_RESULT}(非 success 时未回写版本记录,下次定时会重试)"
+            echo "- 产物:"
+            for f in dist/*; do
+              [ -f "$f" ] || continue
+              echo "- \`$(basename "$f")\` ($(( $(stat -c %s "$f") / 1000000 )) MB)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 只在"跟随最新 release"模式、发版成功且两个平台的构建都成功时回写;
+  # 手动指定 i18n_tag 的构建不改版本记录
+  record:
+    name: Record built version
+    needs: [resolve, release]
+    # 显式要求发版作业成功:发布失败(比如上传出错)时不能回写版本号,
+    # 否则残缺的 release 不会再被重试
+    if: needs.resolve.outputs.TRACKED == 'true' && needs.release.result == 'success' && needs.release.outputs.COMPLETE == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Record built version
+        env:
+          REF: ${{ needs.resolve.outputs.REF }}
+        run: |
+          # 与原 pwsh 写法一致:ASCII、无 BOM、无结尾换行
+          printf '%s' "$REF" > latest_build.txt
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add latest_build.txt
+          if git diff --cached --quiet; then
+            echo 'latest_build.txt already up to date.'
+            exit 0
+          fi
+          git commit -m "Built $REF (official upstream)"
+          # 先提交再 rebase:带着暂存改动 pull --rebase 会被 git 拒绝
+          git pull --rebase
+          git push
