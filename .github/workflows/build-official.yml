@@ -553,43 +553,6 @@ jobs:
         working-directory: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
         run: bash script/bundle-mac aarch64-apple-darwin
 
-      # --printenv 是 main() 里的提前返回分支(同 Windows 冒烟);随后挂载 DMG,
-      # 校验签名完整、Bundle ID 与架构,并确认二进制里确实嵌入了 zh-CN 语言包
-      - name: Smoke test
-        env:
-          ZED_VERSION: ${{ needs.resolve.outputs.ZED_VERSION }}
-        run: |
-          out="i18n/.cache/zed/$ZED_VERSION/target/aarch64-apple-darwin/release"
-          bin="$out/zed"
-          dmg="$out/Zed-aarch64.dmg"
-          ls -lh "$bin" "$dmg"
-
-          # macOS 没有 timeout 命令,用 perl 自带的 alarm 限制 90 秒
-          perl -e 'alarm shift; exec @ARGV' 90 "$bin" --printenv > /dev/null
-          echo 'zed --printenv: OK'
-
-          mnt="$(mktemp -d)"
-          hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mnt" "$dmg"
-          app="$mnt/Zed.app"
-          codesign --verify --deep --verbose "$app"
-          id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
-          arch="$(lipo -archs "$app/Contents/MacOS/zed")"
-          min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
-          echo "bundle: $id / $arch / macOS >= $min_os"
-          if [ "$id" != "dev.zed.Zed" ] || [ "$arch" != "arm64" ]; then
-            echo "::error::意外的 Bundle ID 或架构: $id / $arch"
-            exit 1
-          fi
-
-          # 语言包以原始 JSON 嵌入二进制(rust_embed),可直接检出
-          if ! grep -a -q '"bundle":"zh-CN.json"' "$app/Contents/MacOS/zed"; then
-            echo '::error::二进制里没有找到 zh-CN 语言包'
-            exit 1
-          fi
-          echo "embedded locale bundles: $(grep -a -o '"bundle":"[^"]*"' "$app/Contents/MacOS/zed" | sort -u | tr '\n' ' ')"
-          hdiutil detach -quiet "$mnt"
-          echo 'Smoke test passed.'
-
       - name: Package artifacts
         env:
           REF: ${{ needs.resolve.outputs.REF }}
@@ -606,13 +569,72 @@ jobs:
 
           ls -lh dist
 
+      # 先上传、再冒烟:冒烟失败时 DMG 也不会丢,可以取回来排查
+      # (gh run download -n dist-macos)。发版作业只认成功的构建,不会把它发出去。
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-macos
           path: dist/*
           if-no-files-found: error
-          retention-days: 1 # 只需活到同一次运行里的 release 作业
+          retention-days: 7
+
+      # --printenv 是 main() 里的提前返回分支(同 Windows 冒烟);随后挂载打好的
+      # DMG,校验签名完整、Bundle ID 与架构。这几项都在真实构建上验证过,失败即终止。
+      #
+      # 语言包不在这里做硬校验:zed 工作区给 rust-embed 开了 compression 特性,
+      # assets/locales/*.json 在编译期被 DEFLATE 成字节字面量,二进制里没有明文可查
+      # (按明文硬查会把一次两三个小时的正确构建判死)。汉化是否生效由前面的
+      # generate-runtime-bundles / apply-universal 保证 —— 它们出错会直接失败。
+      # 这里只打印几项诊断,供人工核对。
+      - name: Smoke test
+        env:
+          ZED_VERSION: ${{ needs.resolve.outputs.ZED_VERSION }}
+        run: |
+          out="i18n/.cache/zed/$ZED_VERSION/target/aarch64-apple-darwin/release"
+          bin="$out/zed"
+          ls -lh "$bin" dist/*.dmg
+
+          # macOS 没有 timeout 命令,用 perl 自带的 alarm 限制 90 秒
+          perl -e 'alarm shift; exec @ARGV' 90 "$bin" --printenv > /dev/null
+          echo 'zed --printenv: OK'
+
+          dmg="$(ls dist/*.dmg)"
+          mnt="$(mktemp -d)"
+          hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mnt" "$dmg"
+          app="$mnt/Zed.app"
+          codesign --verify --deep --verbose "$app"
+          id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+          arch="$(lipo -archs "$app/Contents/MacOS/zed")"
+          min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          echo "bundle: $id / $arch / macOS >= $min_os"
+          if [ "$id" != "dev.zed.Zed" ] || [ "$arch" != "arm64" ]; then
+            echo "::error::意外的 Bundle ID 或架构: $id / $arch"
+            exit 1
+          fi
+
+          # 诊断(不改变构建结果):压缩后的语言包查不了,只看 rust-embed 生成的
+          # 路径键、以及写进元数据的源文件 SHA-256 摘要是否还在二进制里
+          python3 - "$app/Contents/MacOS/zed" "i18n/.cache/zed/$ZED_VERSION/assets/locales" <<'EOF'
+          import hashlib
+          import sys
+
+          binary = open(sys.argv[1], "rb").read()
+          print("locale bundle diagnostics (informational; bundles are compressed at compile time):")
+          for name in ("index.json", "zh-CN.json", "ja-JP.json"):
+              print(f"  path key {name!r}: {binary.count(name.encode())} occurrence(s)")
+          try:
+              bundle = open(f"{sys.argv[2]}/zh-CN.json", "rb").read()
+          except OSError as error:
+              print(f"  zh-CN.json source bundle unavailable: {error}")
+          else:
+              digest = hashlib.sha256(bundle).digest()
+              print(f"  sha256(zh-CN.json) raw digest present in binary: {'yes' if digest in binary else 'no'}")
+          if b"ja-JP.json" in binary:
+              print("::warning::二进制里出现了已禁用语言的路径键 ja-JP.json,语言裁剪可能没生效")
+          EOF
+          hdiutil detach -quiet "$mnt"
+          echo 'Smoke test passed.'
 
       - name: Job summary
         if: always()

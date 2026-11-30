@@ -94,6 +94,8 @@ macOS 版**不打便携化补丁**，就是用 Zed 官方的打包脚本 `script
 
 之所以直接复用 zed-i18n 的函数、而不是把正则抄进本仓库：补丁与它 `config/project.toml` 锁定的官方 commit 是配套测试过的，i18n tag 能发布就说明补丁一定能应用；上游脚本变动时会硬失败。
 
+打包完成后有一道冒烟：运行编译出的二进制（`--printenv`）、挂载 DMG 校验签名、Bundle ID 与架构。语言包是否打进去**没有**在二进制里做硬校验——zed 的工作区给 `rust-embed` 开了 `compression` 特性，语言包在编译期被 DEFLATE 成字节字面量，二进制里没有明文可查；汉化是否生效由前面的语言包生成与注入步骤保证，这两步出错会直接让构建失败。
+
 ### 编译配置
 
 **Windows**
@@ -165,7 +167,8 @@ resolve ─┬─> build-windows ─┐
 
 - "Check macOS toolchain" 报 `DEVELOPER_DIR` 不存在：runner 镜像里的 Xcode 版本变了。到 [actions/runner-images](https://github.com/actions/runner-images) 查 `macos-15` 当前自带的 Xcode 26+ 路径，更新 `build-macos` 作业的 `DEVELOPER_DIR`；
 - "Patch bundle-mac for CI" 报 `ImportError` / `ValueError`：zed-i18n 改了 `patch_remote_server_build` 的名字或签名，或者官方 `bundle-mac` 结构变了。对照它最新的 `tools/zed_i18n/ci_release.py` 调整那一处调用；
-- "Build and bundle Zed" 超时：正常约 2.5~3 小时。确认没有多编东西（比如补丁没生效、又编了一遍 `remote_server`），再考虑把 `timeout-minutes` 往上调（GitHub 托管机上限 360）。
+- "Build and bundle Zed" 超时：正常约 2.5~3 小时。确认没有多编东西（比如补丁没生效、又编了一遍 `remote_server`），再考虑把 `timeout-minutes` 往上调（GitHub 托管机上限 360）；
+- "Smoke test" 失败：DMG 在冒烟之前就已作为构建产物上传（保留 7 天），先取回来排查：`gh run download <run-id> -n dist-macos`。`--printenv` 超时或非零退出说明二进制起不来；`codesign` 校验失败说明打包或签名出了问题；Bundle ID/架构不对说明 `bundle-mac` 的行为变了。日志末尾的几行"locale bundle diagnostics"（路径键出现次数、源文件 SHA-256 摘要是否在二进制里）只供参考，不影响构建结果。
 
 ## 本地构建
 
