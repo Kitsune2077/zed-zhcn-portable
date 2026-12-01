@@ -1,8 +1,10 @@
 name: Build Windows portable + macOS (zh-CN) · official upstream
 
-# 默认发版工作流:跟随 zed-industries/zed 官方发布,在 CI 里打上汉化补丁后出包:
-#   - Windows:便携版(汉化 + 便携化补丁),单文件 exe / ZIP / 安装包
-#   - macOS(Apple Silicon):标准 Zed.app + DMG(仅汉化,不含便携化补丁)
+# 默认发版工作流:跟随 zed-industries/zed 官方发布,在 CI 里打上汉化补丁后出包。
+# 两个平台预置同一份配置(默认简体中文 / 关闭自动更新 / 关闭遥测),区别只在:
+#   - Windows:便携版(便携化补丁:数据重定向到 exe 同级的 data 文件夹),
+#     单文件 exe / ZIP / 安装包
+#   - macOS(Apple Silicon):标准 Zed.app + DMG,不做便携化
 #
 # 版本跟随链: zed-industries/zed(官方) -> LI-NA/zed-i18n(官方源码 + AI 翻译,0~1 天跟进)
 #           -> 本仓库(checkout 官方源码 -> 嵌入 zh-CN 语言包并注入语言设置
@@ -402,8 +404,9 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
 
-  # macOS(Apple Silicon):标准 Zed.app + DMG,只做汉化,不打便携化补丁
-  # (数据仍走系统默认目录 ~/Library/Application Support/Zed)。
+  # macOS(Apple Silicon):标准 Zed.app + DMG。与 Windows 同样预置中文、关闭
+  # 自动更新与遥测,但不做便携化 —— 配置仍在 ~/.config/zed,数据仍在
+  # ~/Library/Application Support/Zed。
   # 打包复用官方 script/bundle-mac:cargo-bundle 组装 Zed.app、内嵌 git、
   # adhoc 签名、hdiutil 生成带许可协议的 DMG —— 与官方发版同一条流程,
   # 区别只在源码已被注入汉化。运行环境与 zed-i18n 官方发版保持一致。
@@ -423,6 +426,11 @@ jobs:
       # 沿用 zed-i18n 发版的做法,把 Cargo 并行任务数限制为 2
       CARGO_BUILD_JOBS: 2
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      # 编译期关闭自动更新(zed-i18n 发版同款做法):auto_update crate 用
+      # option_env! 读它,设置了就不再轮询更新,菜单里的"检查更新"只会弹出
+      # 下面这段说明。对所有用户生效,包括带着已有配置迁移过来、没被预置
+      # 配置覆盖到的用户。副作用:cli crate 会因此不再提供 `zed --uninstall`
+      ZED_UPDATE_EXPLANATION: '这是 Zed 社区汉化版,自动更新已关闭:官方更新包是英文的,会覆盖掉汉化。请到 https://github.com/Kitsune2077/zed-zhcn-portable/releases 下载新版本。'
     steps:
       - name: Checkout this repository
         uses: actions/checkout@v4
@@ -490,6 +498,12 @@ jobs:
       - name: Apply universal localization (zed-i18n)
         working-directory: i18n
         run: uv run zed-i18n apply-universal --zed-root ".cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}"
+
+      # 与 Windows 同一份预置配置(默认简体中文 / 关闭自动更新 / 关闭遥测),
+      # 但用 --seed-only:不重定向数据目录,只在还没有配置文件时把它写到
+      # 平台默认位置(macOS 为 ~/.config/zed/settings.json),已有配置不碰
+      - name: Apply first-run settings patch (non-portable)
+        run: python scripts/apply_portable_patch.py "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}" --seed-settings seed/settings-official.json --seed-only
 
       # 官方 bundle-mac 会单独再编一遍 remote_server(SSH 远程开发的服务端;
       # 特性集不同,共享 crate 几乎要重编一遍),而它并不进 DMG —— 远程开发时
@@ -633,6 +647,31 @@ jobs:
           if b"ja-JP.json" in binary:
               print("::warning::二进制里出现了已禁用语言的路径键 ja-JP.json,语言裁剪可能没生效")
           EOF
+
+          # 预置配置和"更新已关闭"的说明都是以字符串字面量原样编进二进制的
+          # 运行时数据,可以直接核对;缺了就说明补丁或 ZED_UPDATE_EXPLANATION 没生效
+          python3 - "$app/Contents/MacOS/zed" seed/settings-official.json "$ZED_UPDATE_EXPLANATION" <<'EOF'
+          import sys
+
+          binary = open(sys.argv[1], "rb").read()
+          # Same newline normalisation as the patch script's read_text()
+          seed = open(sys.argv[2], encoding="utf-8").read()
+          if not seed.endswith("\n"):
+              seed += "\n"
+          explanation = sys.argv[3]
+          # An empty needle would match anything, so treat it as missing too
+          missing = [
+              name
+              for name, needle in (
+                  ("预置配置", seed.encode("utf-8")),
+                  ("更新器关闭说明", explanation.encode("utf-8")),
+              )
+              if not needle or needle not in binary
+          ]
+          for name in missing:
+              print(f"::error::二进制里没有找到{name}的字符串字面量,补丁或 ZED_UPDATE_EXPLANATION 可能没生效")
+          sys.exit(1 if missing else 0)
+          EOF
           hdiutil detach -quiet "$mnt"
           echo 'Smoke test passed.'
 
@@ -718,9 +757,11 @@ jobs:
 
           ## macOS(Apple Silicon)
 
-          - 标准 \`Zed.app\`,打开 DMG 后拖入"应用程序"即可;**不含便携化补丁**,配置等数据保存在系统默认位置 \`~/Library/Application Support/Zed\`
-          - 界面语言:首次启动跟随系统语言(中文系统即显示中文);其他语言的系统请在设置中搜索"Display Language / 显示语言"切换为"简体中文"。仅内置中文与英文两种语言包
-          - 自动更新:**默认开启**,官方发布新版本后会被替换为英文官方版;想保留汉化请在 \`settings.json\` 中设置 \`"auto_update": false\`,并回本仓库 Releases 手动升级
+          - 标准 \`Zed.app\`,打开 DMG 后拖入"应用程序"即可;**不含便携化补丁**:配置在 \`~/.config/zed/\`,扩展/数据库/日志在 \`~/Library/Application Support/Zed/\`
+          - 界面语言:没有配置文件时,首次启动预置为简体中文(\`ui_locale: zh-CN\`),可在设置中切换为 English 或跟随系统;仅内置中文与英文两种语言包
+          - 自动更新:已禁用(编译期关闭,菜单里的"检查更新"只会弹出版本说明),升级请到本仓库 Releases 下载新版本
+          - 遥测与崩溃诊断:已在预置配置中关闭
+          - 已有自己的配置文件时(例如从官方版迁移)不会覆盖:界面语言与遥测沿用现有设置,自动更新照样是关闭的
           EOF
             fi
 

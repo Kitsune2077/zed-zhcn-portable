@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Apply the portable-data-dir patch to a checked-out zed source tree
-(official zed-industries/zed or any fork, e.g. zed-ZH_CN).
+"""Seed first-run settings into a checked-out zed source tree, optionally
+making it portable (official zed-industries/zed or any fork, e.g. zed-ZH_CN).
 
 This is an insertion-only, anchor-based patch (deliberately not a unified
-diff, so it survives unrelated upstream changes to main.rs):
+diff, so it survives unrelated upstream changes to main.rs).
+
+Default (portable) mode:
 
   * right before ``init_paths()`` in ``crates/zed/src/main.rs`` it inserts a
     block that, when the executable's folder is writable, redirects ALL user
@@ -13,15 +15,22 @@ diff, so it survives unrelated upstream changes to main.rs):
     Files) the block does nothing and Zed falls back to its platform default
     directories.
 
+``--seed-only`` mode (non-portable builds, e.g. the macOS app bundle):
+
+  * right after ``init_paths()`` it inserts a much smaller block that seeds
+    the same ``settings.json`` in the platform-default config dir - and only
+    when no settings file exists yet, so an existing configuration is never
+    touched. Data directories are left alone.
+
 The seeded settings default to a Chinese, no-auto-update config (suited to
 runtime-i18n forks like zed-ZH_CN). Pass ``--seed-settings <file>`` to embed
 a different JSON file - e.g. the official-source build (zed-i18n pipeline)
 bakes translations into the binary and seeds no ``ui_language`` key.
 
 The script is idempotent and fails loudly (non-zero exit) when upstream code
-drifts, so CI never silently produces a non-portable build.
+drifts, so CI never silently produces an unpatched build.
 
-Usage: apply_portable_patch.py <zed-source-root> [--seed-settings <json-file>]
+Usage: apply_portable_patch.py <zed-source-root> [--seed-settings <json-file>] [--seed-only]
 """
 
 import sys
@@ -76,6 +85,27 @@ if args.user_data_dir.is_none() {
 '''
 
 
+# --seed-only mode: just the settings seed, at the platform-default location.
+# It has to run after init_paths() (that is what creates the config dir), so
+# the block goes above SEED_ONLY_ANCHOR - the first statement following the
+# init_paths() error handling (verified against zed v1.30.2).
+SEED_ONLY_BLOCK = '''\
+{
+    let settings_path = paths::settings_file();
+    if !settings_path.exists() {
+        if let Some(parent) = settings_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            settings_path,
+            __SEED_SETTINGS_LITERAL__
+        );
+    }
+}
+'''
+SEED_ONLY_ANCHOR = "zlog::init();"
+
+
 def seed_settings_literal(seed_path: str | None) -> str:
     """Return a Rust raw string literal with the seed settings JSON."""
     if seed_path is None:
@@ -98,7 +128,8 @@ def seed_settings_literal(seed_path: str | None) -> str:
 def fail(msg: str) -> int:
     print(f"error: {msg}", file=sys.stderr)
     print(
-        "error: upstream zed code drifted; update ANCHORS / RUST_BLOCK in "
+        "error: upstream zed code drifted; update ANCHORS / RUST_BLOCK "
+        "(or SEED_ONLY_ANCHOR / SEED_ONLY_BLOCK) in "
         "scripts/apply_portable_patch.py and re-run.",
         file=sys.stderr,
     )
@@ -112,13 +143,16 @@ def main() -> int:
         idx = args.index("--seed-settings")
         if idx + 1 >= len(args):
             print("usage: apply_portable_patch.py <zed-source-root> "
-                  "[--seed-settings <json-file>]", file=sys.stderr)
+                  "[--seed-settings <json-file>] [--seed-only]", file=sys.stderr)
             return 2
         seed_path = args[idx + 1]
         del args[idx:idx + 2]
+    seed_only = "--seed-only" in args
+    if seed_only:
+        args.remove("--seed-only")
     if len(args) != 1:
-        print(f"usage: {sys.argv[0]} <zed-source-root> [--seed-settings <json-file>]",
-              file=sys.stderr)
+        print(f"usage: {sys.argv[0]} <zed-source-root> "
+              "[--seed-settings <json-file>] [--seed-only]", file=sys.stderr)
         return 2
     root = Path(args[0])
 
@@ -129,7 +163,11 @@ def main() -> int:
             return fail(f"{path} not found - is this a zed source checkout?")
 
     paths_src = paths_rs.read_text(encoding="utf-8")
-    if "pub fn set_custom_data_dir" not in paths_src:
+    if seed_only:
+        # Where the seed goes in a non-portable build
+        if "pub fn settings_file" not in paths_src:
+            return fail("paths::settings_file no longer exists upstream.")
+    elif "pub fn set_custom_data_dir" not in paths_src:
         return fail("paths::set_custom_data_dir no longer exists upstream.")
 
     src = main_rs.read_text(encoding="utf-8")
@@ -137,7 +175,7 @@ def main() -> int:
         print("portable patch: already applied, nothing to do")
         return 0
 
-    if "args.user_data_dir" not in src:
+    if not seed_only and "args.user_data_dir" not in src:
         return fail("'args.user_data_dir' no longer referenced in main.rs.")
 
     anchor_idx = None
@@ -153,17 +191,26 @@ def main() -> int:
     if anchor_idx is None:
         return fail("no init_paths() anchor found in main.rs.")
 
-    block = RUST_BLOCK.replace(
+    block = (SEED_ONLY_BLOCK if seed_only else RUST_BLOCK).replace(
         "__SEED_SETTINGS_LITERAL__", seed_settings_literal(seed_path)
     )
 
-    header = "\n".join(
-        [
-            f"{indent}// {MARKER}: keep all user data in a `data` folder next",
-            f"{indent}// to the executable when writable, and seed a",
-            f"{indent}// no-auto-update settings.json on first run.",
-        ]
-    )
+    if seed_only:
+        header = "\n".join(
+            [
+                f"{indent}// {MARKER}: seed first-run settings (default UI locale,",
+                f"{indent}// no auto-update, no telemetry) in the platform-default",
+                f"{indent}// config dir when no settings file exists yet.",
+            ]
+        )
+    else:
+        header = "\n".join(
+            [
+                f"{indent}// {MARKER}: keep all user data in a `data` folder next",
+                f"{indent}// to the executable when writable, and seed a",
+                f"{indent}// no-auto-update settings.json on first run.",
+            ]
+        )
     # Indent every line to match the anchor, EXCEPT lines inside the seed
     # settings raw string literal (they are the literal's content - indenting
     # them would just add noise whitespace to the generated settings.json).
@@ -181,13 +228,29 @@ def main() -> int:
     body = "\n".join(indented)
 
     lines = src.splitlines(keepends=True)
+
+    # Portable mode goes above init_paths(); seed-only mode below it, since
+    # that call is what creates the config dir. Take the first statement
+    # after the init_paths() error handling, allowing for inserted lines.
+    insert_at = anchor_idx
+    if seed_only:
+        insert_at = None
+        for i in range(anchor_idx + 1, min(anchor_idx + 1 + 40, len(lines))):
+            if SEED_ONLY_ANCHOR in lines[i]:
+                insert_at = i
+                break
+        if insert_at is None:
+            return fail(
+                f"no {SEED_ONLY_ANCHOR!r} anchor found after init_paths() in main.rs."
+            )
+
     inserted = [line + "\n" for line in f"{header}\n{body}".split("\n")]
-    prev = lines[anchor_idx - 1] if anchor_idx > 0 else "\n"
+    prev = lines[insert_at - 1] if insert_at > 0 else "\n"
     prefix = [] if prev.strip() == "" else ["\n"]
-    patched = lines[:anchor_idx] + prefix + inserted + ["\n"] + lines[anchor_idx:]
+    patched = lines[:insert_at] + prefix + inserted + ["\n"] + lines[insert_at:]
     main_rs.write_text("".join(patched), encoding="utf-8", newline="")
 
-    print(f"portable patch: inserted {len(inserted)} lines above line {anchor_idx + 1}:")
+    print(f"portable patch: inserted {len(inserted)} lines above line {insert_at + 1}:")
     for line in inserted:
         print(f"  + {line.rstrip()}")
     return 0
