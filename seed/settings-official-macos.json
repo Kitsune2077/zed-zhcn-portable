@@ -1,0 +1,8 @@
+{
+  "ui_locale": "zh-CN",
+  "auto_update": true,
+  "telemetry": {
+    "diagnostics": false,
+    "metrics": false
+  }
+}

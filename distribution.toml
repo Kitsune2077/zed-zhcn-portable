@@ -1,0 +1,41 @@
+# zed-i18n "distribution overlay" for this repository's macOS build.
+#
+# Applied by build-official.yml's macOS job (step "Point auto-update at this
+# repo's releases") via zed-i18n's apply_distribution_patches(). Identity
+# values are deliberately identical to upstream Zed - the patch helpers treat
+# a same-value replacement as an explicit no-op - so the app keeps its name,
+# bundle id and config paths, and an in-app update rsyncs cleanly over an
+# existing install. Only the publisher link and the in-app update source
+# point at this repository.
+#
+# The updater fetches update.manifest_url at runtime and expects a manifest
+# of the shape {zed_version, i18n_revision, assets: [...]}; each release
+# generates one with scripts/make_update_manifest.py.
+
+product_name = "Zed"
+product_slug = "zed-zhcn"
+
+[identity]
+macos_bundle_id = "dev.zed.Zed"
+linux_app_id = "dev.zed.Zed"
+
+[windows]
+# All identical to upstream Zed; the macOS build never runs the Windows
+# bundler, these only keep patch_windows_* a no-op when it passes through.
+app_identifier = "Zed-Editor-Stable"
+app_id = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
+app_user_id = "ZedIndustries.Zed"
+appx_name = "ZedIndustries.Zed"
+appx_full_name = "ZedIndustries.Zed_1.0.0.0_neutral__japxn1gcva8rg"
+mutex = "Zed-Stable-Instance-Mutex"
+registry_value = "Zed"
+setup_name = "Zed"
+shell_name_short = "Z&ed"
+
+[publisher]
+name = "Kitsune2077/zed-zhcn-portable"
+url = "https://github.com/Kitsune2077/zed-zhcn-portable"
+
+[update]
+enabled = true
+manifest_url = "https://github.com/Kitsune2077/zed-zhcn-portable/releases/latest/download/manifest.json"
