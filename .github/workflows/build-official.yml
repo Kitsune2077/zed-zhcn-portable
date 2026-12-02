@@ -615,6 +615,16 @@ jobs:
             printf '%s  %s' "$(shasum -a 256 "$f" | cut -d ' ' -f1)" "$(basename "$f")" > "$f.sha256"
           done
 
+          # --- 应用内更新清单:随产物一起上传,发版作业原样转发成 release 资产
+          # (releases/latest/download/manifest.json)。必须在作业里生成 —— 发版
+          # 作业不 checkout 仓库,拿不到生成脚本,而清单描述的正是这里的 DMG
+          python3 scripts/make_update_manifest.py \
+            --dist dist \
+            --dmg "Zed-zhCN-$ver-macos-arm64.dmg" \
+            --ref "$REF" \
+            --repository "$GITHUB_REPOSITORY" \
+            --out dist/manifest.json
+
           ls -lh dist
 
       # 先上传、再冒烟:冒烟失败时 DMG 也不会丢,可以取回来排查
@@ -831,23 +841,7 @@ jobs:
 
           cat "dist/release-notes.md"
 
-      # 应用内更新清单:macOS 构建的更新器从这里读最新版本与 DMG 地址
-      # (releases/latest/download/manifest.json)。必须先于 Create release 生成,
-      # 并作为资产一起上传
-      - name: Generate update manifest
-        if: needs.build-macos.result == 'success'
-        env:
-          REF: ${{ needs.resolve.outputs.REF }}
-        run: |
-          ver="${REF#v}"
-          python3 scripts/make_update_manifest.py \
-            --dist dist \
-            --dmg "Zed-zhCN-$ver-macos-arm64.dmg" \
-            --ref "$REF" \
-            --repository "$GITHUB_REPOSITORY" \
-            --out dist/manifest.json
-          cat dist/manifest.json
-
+      # manifest.json 由 macOS 作业生成并随 artifact 到达(它不 checkout 仓库)
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
