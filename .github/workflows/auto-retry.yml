@@ -1,0 +1,145 @@
+name: Auto-retry failed builds
+
+# build-official 的 macOS arm64 作业容量不足时自动重跑。
+#
+# 触发:build-official 以 failure 结束,且总尝试次数 < 3。整轮 run 被手动取消时
+# 结论是 cancelled(不是 failure),不会触发。
+#
+# 只在"macOS 作业从未拿到 runner 就被取消"时重跑。这是 GitHub 托管 macOS
+# arm64 容量不足的典型表现(CANCELLED / steps 为空 / runner_id 为 0,注解是
+# "The job was not acquired by Runner of type hosted ...")。冒烟测试、发版
+# 步骤等真实失败不会自动重跑:那些是确定性问题,重编 2.5 小时也不会变好。
+#
+# 用 GITHUB_TOKEN 触发的重跑不会再次触发 workflow_run,所以"最多 3 次尝试"
+# 在一个 job 内完成:等 5/15 分钟 → 整轮重跑(cancelled 作业不在 rerun failed
+# jobs 的范围内)→ 轮询到新一轮结束 → 仍是容量取消就再试,出现真实失败就停。
+#
+# 3 次仍失败就交给 build-official 自己的 12 小时定时任务兜底:record 不通过时
+# latest_build.txt 不会前进,下一次定时检查会重新构建缺包的版本。
+
+on:
+  workflow_run:
+    workflows: ["Build Windows portable + macOS (zh-CN) · official upstream"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+# 同一个 run 的多次完成事件串行处理(cancel-in-progress: false):
+# 万一 token 触发的重跑仍然产生了 workflow_run 事件,后来的看门狗会排队,
+# 不会和正在轮询的看门狗同时调用重跑 API
+concurrency:
+  group: auto-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry capacity-cancelled build
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    # 最坏情况:一次 15 分钟容量取消 + 一次 2.5 小时构建,留足余量
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Retry while no macOS runner is acquired
+        run: |
+          set -euo pipefail
+
+          MAX_ATTEMPTS=3
+          run_api="repos/$REPO/actions/runs/$RUN_ID"
+
+          # 输出: status conclusion run_attempt
+          # conclusion 为空时用 none 占位,避免 read 按空白分词时字段错位
+          run_state() {
+            gh api "$run_api" --jq '[.status, (.conclusion // "none"), (.run_attempt | tostring)] | join(" ")'
+          }
+
+          # 判断最新一次尝试是否只有"容量取消":返回 0 表示是。
+          # - 非 success/skipped 的作业必须全部是 cancelled + 没跑过 step + 没分配 runner;
+          # - 至少有一个 macOS 作业符合该特征。
+          capacity_only() {
+            gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100&filter=latest" > jobs.json
+
+            local unexplained macos_capacity macos_conclusions
+            unexplained="$(jq -r '
+              [ .jobs[]
+                | select(.conclusion != "success" and .conclusion != "skipped")
+                | select(
+                    (.conclusion == "cancelled" and ((.steps // []) | length) == 0 and (.runner_id // 0) == 0)
+                    | not
+                  )
+              ] | length
+            ' jobs.json)"
+            macos_capacity="$(jq -r '
+              [ .jobs[]
+                | select(.name | contains("macOS"))
+                | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0 and (.runner_id // 0) == 0)
+              ] | length
+            ' jobs.json)"
+            macos_conclusions="$(jq -r '[.jobs[] | select(.name | contains("macOS")) | (.conclusion // "unknown")] | join(",")' jobs.json)"
+
+            echo "macOS 作业: ${macos_conclusions:-<无>}; 非容量失败的作业数: $unexplained"
+            [ "$unexplained" -eq 0 ] && [ "$macos_capacity" -gt 0 ]
+          }
+
+          read -r status conclusion attempt <<<"$(run_state)"
+          echo "触发时: status=$status conclusion=${conclusion:-<none>} attempt=$attempt"
+
+          while [ "$attempt" -lt "$MAX_ATTEMPTS" ]; do
+            if ! capacity_only; then
+              echo "失败不是 macOS runner 容量取消(存在真实失败的作业),不自动重跑。"
+              break
+            fi
+
+            if [ "$attempt" -le 1 ]; then delay=300; else delay=900; fi
+            echo "macOS 作业未拿到 runner 就被取消;等待 ${delay}s 后整轮重跑(第 $((attempt + 1)) / $MAX_ATTEMPTS 次尝试)。"
+            sleep "$delay"
+
+            # cancelled 作业不会出现在 rerun-failed-jobs 里,只能整轮重跑;
+            # 已成功的 Windows 会重编一次,这是拿到 macOS runner 的唯一办法
+            gh api -X POST "$run_api/rerun" > /dev/null
+
+            # 等新一次尝试开始(重跑 API 返回后 status 可能短暂仍是 completed)
+            started=false
+            for _ in $(seq 1 120); do
+              read -r status conclusion current_attempt <<<"$(run_state)"
+              if [ "$current_attempt" -gt "$attempt" ] || [ "$status" != "completed" ]; then
+                attempt=$current_attempt
+                started=true
+                break
+              fi
+              sleep 10
+            done
+            if [ "$started" != true ]; then
+              echo "::error::重跑已请求,但 20 分钟内没有观察到新的尝试,停止看门狗。"
+              break
+            fi
+
+            # 等这一轮结束
+            while :; do
+              read -r status conclusion attempt <<<"$(run_state)"
+              if [ "$status" = "completed" ]; then
+                break
+              fi
+              sleep 60
+            done
+            echo "第 $attempt 次尝试结束: conclusion=${conclusion:-<none>}"
+
+            # 成功就收工;非 failure(例如被手动取消)也停;
+            # failure 则回到循环顶部,确认还是不是容量取消
+            [ "$conclusion" = "failure" ] || break
+          done
+
+          read -r status conclusion attempt <<<"$(run_state)"
+          {
+            echo "## 自动重跑看门狗"
+            echo
+            echo "- 目标 run: [\`$RUN_ID\`](https://github.com/$REPO/actions/runs/$RUN_ID)"
+            echo "- 最终状态: \`$status\` / \`${conclusion:-<none>}\`(第 $attempt 次尝试,上限 $MAX_ATTEMPTS)"
+            echo "- 说明:仅当 macOS 作业是“未拿到 runner 就被取消”时才重跑;真实失败不重跑。"
+          } >> "$GITHUB_STEP_SUMMARY"

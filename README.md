@@ -45,7 +45,7 @@
 
 ## 工作原理
 
-本仓库是"壳仓库"，**不含任何 Zed 源码**，只有两个工作流、两个构建脚本（便携补丁 + 语言裁剪）、一套 Inno Setup 安装包脚本和两份预置配置。默认发版跟随链：
+本仓库是"壳仓库"，**不含任何 Zed 源码**，只有两套构建工作流（默认 + 兜底）、一个失败自动重跑看门狗、两个构建脚本（便携补丁 + 语言裁剪）、一套 Inno Setup 安装包脚本和两份预置配置。默认发版跟随链：
 
 ```
 zed-industries/zed(官方)             源码 tag,如 v1.27.0
@@ -146,9 +146,19 @@ resolve ─┬─> build-windows ─┐
 - **resolve**：解析版本并决定是否构建，输出官方 tag 与 zed-i18n 锁定的 commit，保证两个平台构建的是同一份源码 + 同一份翻译。版本没有变化 → 后面的作业全部跳过，几乎不消耗 Actions 时长；
 - **build-windows / build-macos**：并行。各自 checkout 官方源码 → 裁剪语言列表 → 生成中文语言包并注入语言设置；Windows 再打便携补丁后 `cargo build`，macOS 依次打"更新指向本仓库"补丁和预置配置补丁（不做便携化），然后跑官方 `bundle-mac`；
 - **release**：两个平台都结束后统一发布到本仓库 Releases（干净 tag 如 `v1.27.0`），Release 说明按实际产出的文件生成。**Windows 产物是发版前提**：macOS 成功则一并发布，失败不影响 Windows 发版；
-- **record**：发版成功、且**两个平台的构建都成功**才回写 `latest_build.txt`。macOS 失败时不回写，下一次定时检查会自动重试整个构建，直到该版本的 DMG 补齐；
+- **record**：发版成功、且**两个平台的构建都成功**才回写 `latest_build.txt`。macOS 失败时不回写，失败自动重跑看门狗会先自动重试（最多 3 次尝试）；仍未成功则下一次定时检查重新构建，直到该版本的 DMG 补齐；
 - macOS 的 Release 里还会生成一份 `manifest.json`（最新版本号 + DMG 地址）——已安装的 macOS 版通过它做应用内更新（见"应用内更新"）；
 - 版本比较是语义化的（`[version]` 比较），zed-i18n 落后于本仓库已发布版本时会正确跳过，不会"降级"覆盖。
+
+### 失败自动重跑
+
+`Auto-retry failed builds`（`auto-retry.yml`）监听默认工作流的完成事件：以 `failure` 结束且总尝试次数 < 3 时，自动处理 macOS arm64 runner 容量不足的问题，避免把 DMG 拖到 12 小时后的下一次定时检查：
+
+- 只认一种失败：macOS 作业**从未拿到 runner 就被取消**（`cancelled`、`steps` 为空、`runner_id` 为 0，日志里是 `The job was not acquired by Runner of type hosted`）。冒烟测试、发版步骤等真实失败**不会**自动重跑——那是确定性问题，重编 2.5 小时也不会变好；
+- 处理方式是在一个看门狗 job 内循环：等 5/15 分钟 → 整轮重跑（`cancelled` 作业不在 `rerun failed jobs` 的范围内，只能整轮重跑；已成功的 Windows 会重编一次）→ 轮询到新一轮结束；仍是容量取消就再试，出现真实失败就停；
+- 最多 3 次尝试（2 次重跑）；仍未成功就等下一次定时检查兜底（`record` 不通过时 `latest_build.txt` 不会前进）；
+- 手动取消整轮 run 的结论是 `cancelled`（不是 `failure`），不会触发自动重跑；
+- 用 `GITHUB_TOKEN` 触发的重跑不会再次触发 `workflow_run`，所以重试循环放在同一个 job 里，而不是靠"每次重跑再触发一次看门狗"。
 
 ### 兜底工作流
 
