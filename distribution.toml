@@ -1,7 +1,9 @@
-# zed-i18n "distribution overlay" for this repository's macOS build.
+# zed-i18n "distribution overlay" for this repository's macOS and Windows
+# builds.
 #
-# Applied by build-official.yml's macOS job (step "Point auto-update at this
-# repo's releases") via zed-i18n's apply_distribution_patches(). Identity
+# Applied by build-official.yml's macOS and Windows jobs (step "Point
+# auto-update at this repo's releases") via zed-i18n's
+# apply_distribution_patches(). Identity
 # values are deliberately identical to upstream Zed - the patch helpers treat
 # a same-value replacement as an explicit no-op - so the app keeps its name,
 # bundle id and config paths, and an in-app update rsyncs cleanly over an
@@ -10,7 +12,9 @@
 #
 # The updater fetches update.manifest_url at runtime and expects a manifest
 # of the shape {zed_version, i18n_revision, assets: [...]}; each release
-# generates one with scripts/make_update_manifest.py.
+# generates one with scripts/make_update_manifest.py. It contains the macOS
+# DMG and the Windows setup.exe; the updater picks the asset matching its
+# own platform/arch.
 
 product_name = "Zed"
 product_slug = "zed-zhcn"

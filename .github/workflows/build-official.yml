@@ -194,6 +194,15 @@ jobs:
       RUSTFLAGS: '-C target-feature=+crt-static'
       SCCACHE_DIR: 'C:\sccache'
       SCCACHE_CACHE_SIZE: 8G
+      # 应用内更新指向本仓库 Releases:与 macOS 共用同一份 manifest.json,
+      # Windows 资产是 setup.exe(更新器以 /update=true 模式装回当前目录,
+      # 再由官方 auto_update_helper 在退出后替换 exe)。必须设置,否则
+      # zed-i18n 的 distribution 补丁不会启用清单更新器
+      ZED_I18N_UPDATE_MANIFEST_URL: 'https://github.com/Kitsune2077/zed-zhcn-portable/releases/latest/download/manifest.json'
+      # 显示在"关于"窗口(Build: zed-zhcn · vX.Y.Z)
+      ZED_I18N_RELEASE_TAG: ${{ needs.resolve.outputs.REF }}
+      # 与 manifest.json 的 i18n_revision 一致(发版脚本写死 0),版本比较即纯 semver
+      ZED_I18N_REVISION: '0'
     steps:
       # zed 仓库有约 240 个符号链接且路径很深,必须先开长路径和开发者模式,
       # 否则 checkout 或编译会失败(zed 官方 CI 的已验证做法)
@@ -258,6 +267,26 @@ jobs:
         working-directory: i18n
         run: uv run zed-i18n apply-universal --zed-root ".cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}"
 
+      # 与 macOS 作业相同:让更新器从本仓库的 manifest 取版本与资产。必须在
+      # apply-universal 之后:distribution 会移动源码字节位置,而 universal
+      # 的注入按字节偏移定位
+      - name: Point auto-update at this repo's releases (zed-i18n)
+        shell: pwsh
+        working-directory: i18n
+        env:
+          ZED_VERSION: ${{ needs.resolve.outputs.ZED_VERSION }}
+        run: |
+          uv run python ../scripts/apply_distribution_patches.py `
+            --zed-root ".cache/zed/$env:ZED_VERSION" `
+            --config ../distribution.toml
+
+      # 本发行版只发单个 zed.exe:把官方 helper 的 22 项换壳清单裁成本目录
+      # 实际安装的文件,并让更新器把 /DIR=<当前 exe 目录> 传给安装包,
+      # 这样便携版/ZIP 版会原地更新,而不是装到默认的 %LOCALAPPDATA% 目录
+      - name: Patch Windows auto-update plumbing
+        shell: pwsh
+        run: python scripts/apply_windows_update_patch.py "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}"
+
       - name: Apply portable-data-dir patch
         shell: pwsh
         run: python scripts/apply_portable_patch.py "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}" --seed-settings seed/settings-official.json
@@ -314,8 +343,9 @@ jobs:
         working-directory: i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}
         # --config .cargo/bundle-config.toml = 官方打包同款优化配置
         # (thin LTO + codegen-units=1 等),编译时间比关 LTO 长约半小时到一小时,
-        # 换取与官方一致的二进制体积
-        run: cargo --config .cargo/bundle-config.toml build --release -p zed
+        # 换取与官方一致的二进制体积。auto_update_helper 是官方换壳工具,
+        # 只需几秒,和主程序一起构建
+        run: cargo --config .cargo/bundle-config.toml build --release -p zed -p auto_update_helper
 
       # zed 没有 --version 参数(disable_version_flag),
       # --printenv 是 main() 里的提前返回分支,可无窗口快速退出,适合冒烟
@@ -332,6 +362,20 @@ jobs:
           }
           if ($p.ExitCode -ne 0) {
             Write-Error "zed.exe --printenv 退出码 $($p.ExitCode)"
+            exit 1
+          }
+
+          # 预置配置和更新清单地址都是原样编进二进制的字符串字面量;
+          # 缺了就说明预置补丁或 ZED_I18N_UPDATE_MANIFEST_URL 没生效
+          python scripts/verify_embedded_strings.py `
+            --binary $exe `
+            --seed "seed/settings-official.json" `
+            --manifest-url "$env:ZED_I18N_UPDATE_MANIFEST_URL"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $helper = 'i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\target\release\auto-update-helper.exe'
+          if (-not (Test-Path -LiteralPath $helper)) {
+            Write-Error "auto-update-helper.exe 没有构建出来: $helper"
             exit 1
           }
           Write-Host 'Smoke test passed.'
@@ -351,10 +395,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item 'i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\target\release\zed.exe' "dist\Zed-zhCN-$ver-portable-x64.exe"
 
-          # --- ZIP 版:exe + 预置配置的 data\,解压即用 ---
-          New-Item -ItemType Directory -Force -Path 'dist\zip\data\config' | Out-Null
+          # --- ZIP 版:exe + USAGE,解压即用 ---
+          # 不打包 data\config\settings.json:便携补丁会在首次启动时生成同样的
+          # 预置配置;这样用新 ZIP 解压覆盖旧目录时,不会冲掉用户已有的设置
+          New-Item -ItemType Directory -Force -Path 'dist\zip' | Out-Null
           Copy-Item 'i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\target\release\zed.exe' 'dist\zip\zed.exe'
-          Copy-Item 'seed\settings-official.json' 'dist\zip\data\config\settings.json'
           Copy-Item 'seed\USAGE.txt' 'dist\zip\'
           # 7z 的 deflate(-mx=9)压缩率明显优于 PowerShell 的 Compress-Archive,
           # 产物仍是标准 .zip;runner 自带 7-Zip
@@ -380,7 +425,100 @@ jobs:
             -ZedRoot "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}" `
             -Version "${{ steps.package.outputs.VERSION }}" `
             -SeedSettings "seed/settings-official.json" `
+            -AutoUpdateHelper "i18n/.cache/zed/${{ needs.resolve.outputs.ZED_VERSION }}\target\release\auto-update-helper.exe" `
             -DistDir "dist"
+
+      # 验证安装包的 update 模式:把新 exe 暂存到 install\、安装 helper、写
+      # versions.txt,且不碰正在运行的 exe / data;再跑 helper 完成换壳。
+      # 目录带空格,同时验证更新器 /DIR 参数的引号处理
+      - name: Test installer update mode
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.package.outputs.VERSION }}'
+          $setup = (Resolve-Path "dist\Zed-zhCN-$ver-setup-x64.exe").Path
+          $built = (Resolve-Path "i18n\.cache\zed\${{ needs.resolve.outputs.ZED_VERSION }}\target\release\zed.exe").Path
+          $root = Join-Path $env:RUNNER_TEMP 'zed-update-test'
+          $app = Join-Path $root 'app dir'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C4E9A2B-3F1D-4B8E-9C5A-2D6F8E1A4B73}_is1'
+
+          if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+          Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$app\data\config" | Out-Null
+          Copy-Item $built "$app\zed.exe"
+          '{"ui_locale":"zh-CN","auto_update":true}' |
+            Set-Content -Path "$app\data\config\settings.json" -Encoding utf8NoBOM
+          $exeBefore = (Get-FileHash "$app\zed.exe").Hash
+          $settingsBefore = Get-Content "$app\data\config\settings.json" -Raw
+
+          $log = Join-Path $root 'install.log'
+          $proc = Start-Process -FilePath $setup -ArgumentList @(
+            '/verysilent',
+            '/update=true',
+            "/DIR=`"$app`"",
+            '/MERGETASKS=!desktopicon',
+            "/LOG=`"$log`""
+          ) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            Get-Content $log -Tail 80
+            Write-Error "installer update mode exited $($proc.ExitCode)"
+            exit 1
+          }
+
+          foreach ($file in @(
+            "$app\install\zed.exe",
+            "$app\tools\auto_update_helper.exe",
+            "$app\updates\versions.txt"
+          )) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              Get-Content $log -Tail 80
+              Write-Error "update mode did not produce $file"
+              exit 1
+            }
+          }
+          if ((Get-FileHash "$app\zed.exe").Hash -ne $exeBefore) {
+            Write-Error 'update mode replaced the running exe; it must only stage install\zed.exe'
+            exit 1
+          }
+          if ((Get-Content "$app\data\config\settings.json" -Raw) -ne $settingsBefore) {
+            Write-Error 'update mode modified user settings'
+            exit 1
+          }
+          if (Test-Path -LiteralPath "$app\unins000.exe") {
+            Write-Error 'portable update left an uninstaller behind'
+            exit 1
+          }
+          if (Test-Path $key) {
+            Remove-Item $key -Recurse -Force
+            Write-Error 'portable update created an uninstall registry key'
+            exit 1
+          }
+          Write-Host 'update mode staging: OK'
+
+          # 再跑 helper 完成换壳(官方 helper,JOBS 已按本发行版裁剪)
+          $helper = Join-Path $app 'tools\auto_update_helper.exe'
+          $hp = Start-Process -FilePath $helper -ArgumentList @('--launch', 'false') -PassThru
+          if (-not $hp.WaitForExit(90000)) {
+            $hp.Kill()
+            Get-Content (Join-Path $app 'tools\auto_update_helper.log') -Tail 80 -ErrorAction SilentlyContinue
+            Write-Error 'auto_update_helper did not finish within 90s'
+            exit 1
+          }
+          if ((Get-FileHash "$app\zed.exe").Hash -ne (Get-FileHash $built).Hash) {
+            Get-Content (Join-Path $app 'tools\auto_update_helper.log') -Tail 80 -ErrorAction SilentlyContinue
+            Write-Error 'helper did not install the staged zed.exe'
+            exit 1
+          }
+          foreach ($dir in @('install', 'updates', 'old')) {
+            if (Test-Path -LiteralPath (Join-Path $app $dir)) {
+              Write-Error "helper did not clean up $dir"
+              exit 1
+            }
+          }
+          Write-Host 'helper swap: OK'
+
+          Remove-Item -Recurse -Force $root
+          Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -517,23 +655,12 @@ jobs:
         env:
           ZED_VERSION: ${{ needs.resolve.outputs.ZED_VERSION }}
         run: |
-          uv run python - <<'EOF'
-          import os
-          from pathlib import Path
+          uv run python ../scripts/apply_distribution_patches.py \
+            --zed-root ".cache/zed/$ZED_VERSION" \
+            --config ../distribution.toml
 
-          from tools.zed_i18n.ci_release import (
-              apply_distribution_patches,
-              load_distribution_config,
-          )
-
-          zed_root = (Path(".cache/zed") / os.environ["ZED_VERSION"]).resolve()
-          config = load_distribution_config("../distribution.toml")
-          apply_distribution_patches(zed_root, config)
-          print(f"applied distribution patches; update manifest: {config.update_manifest_url}")
-          EOF
-
-      # 与 Windows 同一份预置配置(默认简体中文 / 关闭遥测;macOS 版多开
-      # auto_update,由本仓库的清单提供更新),但用 --seed-only:不重定向数据
+      # 与 Windows 同一份预置配置(默认简体中文 / 开启应用内更新 / 关闭遥测),
+      # 但用 --seed-only:不重定向数据
       # 目录,只在还没有配置文件时把它写到平台默认位置
       # (macOS 为 ~/.config/zed/settings.json),已有配置不碰
       - name: Apply first-run settings patch (non-portable)
@@ -615,16 +742,8 @@ jobs:
             printf '%s  %s' "$(shasum -a 256 "$f" | cut -d ' ' -f1)" "$(basename "$f")" > "$f.sha256"
           done
 
-          # --- 应用内更新清单:随产物一起上传,发版作业原样转发成 release 资产
-          # (releases/latest/download/manifest.json)。必须在作业里生成 —— 发版
-          # 作业不 checkout 仓库,拿不到生成脚本,而清单描述的正是这里的 DMG
-          python3 scripts/make_update_manifest.py \
-            --dist dist \
-            --dmg "Zed-zhCN-$ver-macos-arm64.dmg" \
-            --ref "$REF" \
-            --repository "$GITHUB_REPOSITORY" \
-            --out dist/manifest.json
-
+          # 应用内更新清单由发版作业统一生成(它同时拿到 Windows 的 setup.exe,
+          # 一份 manifest 里同时有 macOS 与 Windows 资产),这里只上传 DMG
           ls -lh dist
 
       # 先上传、再冒烟:冒烟失败时 DMG 也不会丢,可以取回来排查
@@ -695,28 +814,10 @@ jobs:
           # 预置配置和更新清单地址都是以字符串字面量原样编进二进制的运行时
           # 数据,可以直接核对;缺了就说明预置补丁或 ZED_I18N_UPDATE_MANIFEST_URL
           # 没生效(后者缺失意味着更新器不会启用)
-          python3 - "$app/Contents/MacOS/zed" seed/settings-official-macos.json "$ZED_I18N_UPDATE_MANIFEST_URL" <<'EOF'
-          import sys
-
-          binary = open(sys.argv[1], "rb").read()
-          # Same newline normalisation as the patch script's read_text()
-          seed = open(sys.argv[2], encoding="utf-8").read()
-          if not seed.endswith("\n"):
-              seed += "\n"
-          manifest_url = sys.argv[3]
-          # An empty needle would match anything, so treat it as missing too
-          missing = [
-              name
-              for name, needle in (
-                  ("预置配置", seed.encode("utf-8")),
-                  ("更新清单地址", manifest_url.encode("utf-8")),
-              )
-              if not needle or needle not in binary
-          ]
-          for name in missing:
-              print(f"::error::二进制里没有找到{name}的字符串字面量,预置补丁或 ZED_I18N_UPDATE_MANIFEST_URL 可能没生效")
-          sys.exit(1 if missing else 0)
-          EOF
+          python3 scripts/verify_embedded_strings.py \
+            --binary "$app/Contents/MacOS/zed" \
+            --seed seed/settings-official-macos.json \
+            --manifest-url "$ZED_I18N_UPDATE_MANIFEST_URL"
           hdiutil detach -quiet "$mnt"
           echo 'Smoke test passed.'
 
@@ -753,6 +854,9 @@ jobs:
     outputs:
       COMPLETE: ${{ needs.build-macos.result == 'success' }}
     steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
@@ -765,6 +869,31 @@ jobs:
         with:
           name: dist-macos
           path: dist
+
+      # 一份 manifest 同时覆盖两个平台:macOS 用 DMG,Windows 用 setup.exe。
+      # 更新器按 platform/arch 选择资产;缺失自己平台的资产会报错,不会回落到
+      # 官方英文版。必须在这里生成:两个 artifact 都已下载齐
+      - name: Generate update manifest
+        env:
+          REF: ${{ needs.resolve.outputs.REF }}
+        run: |
+          ver="${REF#v}"
+          dmg="Zed-zhCN-$ver-macos-arm64.dmg"
+          setup="Zed-zhCN-$ver-setup-x64.exe"
+          args=(--dist dist --ref "$REF" --repository "$GITHUB_REPOSITORY" --out dist/manifest.json)
+          if [ -f "dist/$dmg" ]; then
+            args+=(--dmg "$dmg")
+          else
+            echo "::warning::没有 macOS DMG,manifest 只包含 Windows 资产"
+          fi
+          if [ -f "dist/$setup" ]; then
+            args+=(--setup "$setup")
+          else
+            echo "::error::没有 Windows setup 安装包"
+            exit 1
+          fi
+          python3 scripts/make_update_manifest.py "${args[@]}"
+          cat dist/manifest.json
 
       # Release 说明按实际拿到的产物生成:macOS 作业失败时不会提到 DMG
       - name: Write release notes
@@ -794,7 +923,8 @@ jobs:
 
           - 便携化:所有用户数据(配置/扩展/数据库/日志)保存在 zed.exe 同级的 \`data\` 文件夹,删除 data 即重置,拷贝整个文件夹即迁移;exe 所在目录不可写时自动回退系统默认目录
           - 界面语言:默认简体中文(\`ui_locale: zh-CN\`),可在设置中切换为 English 或跟随系统;仅内置中文与英文两种语言包
-          - 自动更新:已禁用,升级请到本仓库 Releases 下载新版本覆盖
+          - 自动更新:已指向本仓库 Releases —— 应用会定期检查新版本并提示,确认后在应用内下载安装包并原地更新(单文件/ZIP/安装版都会更新所在目录的 exe,\`data\` 数据目录不变);可在设置中关闭
+          - 更早的版本(自动更新被禁用的构建,或 settings.json 里 \`auto_update: false\`)不会自动检查更新:请手动升级到本版本,并在设置中打开"自动更新";之后的版本即可应用内更新
           EOF
 
             if [ "$has_dmg" = yes ]; then
@@ -816,7 +946,7 @@ jobs:
           | 文件 | 说明 |
           | --- | --- |
           | \`Zed-zhCN-$ver-portable-x64.exe\` | Windows 单文件版,下载后直接运行 |
-          | \`Zed-zhCN-$ver-portable-x64.zip\` | Windows ZIP 版,解压后运行 zed.exe,自带预置中文配置 |
+          | \`Zed-zhCN-$ver-portable-x64.zip\` | Windows ZIP 版,解压后运行 zed.exe,首次启动自动生成预置中文配置 |
           EOF
             if [ -f "dist/$setup" ]; then
               echo "| \`$setup\` | Windows 安装版,向导安装(默认用户目录,无需管理员权限),数据仍在安装目录的 \`data\`,带卸载程序 |"
@@ -841,7 +971,7 @@ jobs:
 
           cat "dist/release-notes.md"
 
-      # manifest.json 由 macOS 作业生成并随 artifact 到达(它不 checkout 仓库)
+      # manifest.json 由上一步按实际产物生成,随 Release 一起上传
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:

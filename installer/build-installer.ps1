@@ -2,7 +2,8 @@
 .SYNOPSIS
 Build the Windows setup.exe with Inno Setup (ISCC).
 
-The installer ships zed.exe plus first-run settings. The app itself still
+The installer ships zed.exe plus first-run settings, and (official pipeline
+only) the auto-update helper used for in-app updates. The app itself still
 keeps all user data in <install dir>\data (the portable layout), so the
 installer defaults to %LOCALAPPDATA%\Programs\Zed-zhCN: a per-user directory
 that is always writable without elevation.
@@ -33,7 +34,10 @@ param(
     [Parameter(Mandatory = $true)][string]$SeedSettings,
     [Parameter(Mandatory = $true)][string]$DistDir,
     [string]$UsageFile,
-    [string]$SetupIcon
+    [string]$SetupIcon,
+    # Official Zed auto-update helper. Optional: the ZH_CN fallback workflow
+    # does not build it (its seed keeps auto-update disabled).
+    [string]$AutoUpdateHelper
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,6 +58,11 @@ if (-not (Test-Path -LiteralPath $exe)) {
 $seed = Resolve-FullPath $SeedSettings
 if (-not $UsageFile) { $UsageFile = Join-Path $repoRoot 'seed\USAGE.txt' }
 $usage = Resolve-FullPath $UsageFile
+
+$helper = $null
+if ($AutoUpdateHelper) {
+    $helper = Resolve-FullPath $AutoUpdateHelper
+}
 
 if (-not (Test-Path -LiteralPath $DistDir)) {
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
@@ -103,6 +112,7 @@ $isccArgs = @(
     "/DOutputDir=$dist"
 )
 if ($SetupIcon) { $isccArgs += "/DSetupIcon=$SetupIcon" }
+if ($helper) { $isccArgs += "/DHelperExe=$helper" }
 
 Write-Host "ISCC: $iscc"
 Write-Host "Building Zed-zhCN-$safeVersion-setup-x64.exe"

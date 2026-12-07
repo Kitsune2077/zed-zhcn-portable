@@ -8,6 +8,17 @@
 ; would silently fall back to %LOCALAPPDATA%\Zed, so this script requires
 ; the lowest privilege level and never elevates.
 ;
+; The same installer doubles as the in-app update payload. The updater runs
+; it with `/verysilent /update=true /DIR=<current zed.exe folder>`:
+;   - the new zed.exe is staged in <app>\install\zed.exe instead of replacing
+;     the running binary;
+;   - tools\auto_update_helper.exe is installed (same official helper Zed
+;     uses) and <app>\updates\versions.txt is written;
+;   - shortcuts, registry entries, seed settings and the uninstaller are
+;     skipped/removed for portable copies, so the folder stays portable.
+; After Zed exits, the helper moves install\zed.exe into place. The installer
+; also works without /update=true as the normal first-time installer.
+;
 ; All #define values below are supplied by installer/build-installer.ps1.
 
 #ifndef ZedVersion
@@ -36,6 +47,9 @@
 #endif
 #ifndef SetupIcon
   #define SetupIcon ""
+#endif
+#ifndef HelperExe
+  #define HelperExe ""
 #endif
 
 [Setup]
@@ -81,21 +95,114 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "zed.exe"; Flags: ignoreversion
+; Update mode stages the new binary in <app>\install so the helper can swap it
+; after Zed exits (Windows cannot overwrite a running exe).
+Source: "{#SourceExe}"; DestDir: "{code:GetInstallDir}"; DestName: "zed.exe"; Flags: ignoreversion
+
 ; First-run settings (zh-CN default). Never overwrite an existing config and
 ; never remove it on uninstall: that file belongs to the user once created.
-Source: "{#SeedSettings}"; DestDir: "{app}\data\config"; DestName: "settings.json"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "{#UsageFile}"; DestDir: "{app}"; DestName: "USAGE.txt"; Flags: ignoreversion
-Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+; Update mode must not touch it either.
+Source: "{#SeedSettings}"; DestDir: "{app}\data\config"; DestName: "settings.json"; Flags: onlyifdoesntexist uninsneveruninstall; Check: IsNotUpdating
+Source: "{#UsageFile}"; DestDir: "{app}"; DestName: "USAGE.txt"; Flags: ignoreversion; Check: IsNotUpdating
+Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion; Check: IsNotUpdating
+
+; Official Zed auto-update helper: installed on first install and refreshed
+; by every update; performs the actual exe swap after Zed exits.
+#if FileExists(HelperExe)
+Source: "{#HelperExe}"; DestDir: "{app}\tools"; DestName: "auto_update_helper.exe"; Flags: ignoreversion
+#endif
 
 [Icons]
-Name: "{group}\Zed 汉化便携版"; Filename: "{app}\zed.exe"
-Name: "{autodesktop}\Zed 汉化便携版"; Filename: "{app}\zed.exe"; Tasks: desktopicon
+Name: "{group}\Zed 汉化便携版"; Filename: "{app}\zed.exe"; Check: IsNotUpdating
+Name: "{autodesktop}\Zed 汉化便携版"; Filename: "{app}\zed.exe"; Tasks: desktopicon; Check: IsNotUpdating
 
 [Run]
 Filename: "{app}\zed.exe"; Description: "{cm:LaunchProgram,Zed 汉化便携版}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  UninstallKey =
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C4E9A2B-3F1D-4B8E-9C5A-2D6F8E1A4B73}_is1';
+
+var
+  WasUninstallerPresent: Boolean;
+  WasUninstallKeyPresent: Boolean;
+
+function SwitchHasValue(Name: string; Value: string): Boolean;
+begin
+  Result := CompareText(ExpandConstant('{param:' + Name + '}'), Value) = 0;
+end;
+
+function IsUpdating(): Boolean;
+begin
+  Result := SwitchHasValue('update', 'true') and WizardSilent();
+end;
+
+function IsNotUpdating(): Boolean;
+begin
+  Result := not IsUpdating();
+end;
+
+{ Update mode stages files in <app>\install; normal install targets <app>. }
+function GetInstallDir(Param: string): string;
+begin
+  if IsUpdating() then
+    Result := ExpandConstant('{app}\install')
+  else
+    Result := ExpandConstant('{app}');
+end;
+
+{ Remove the uninstaller/registry entry Inno creates even when updating a
+  portable folder. Called at both ssPostInstall and ssDone so it works no
+  matter when the installer writes them. }
+procedure CleanupPortableUpdateArtifacts();
+begin
+  if not WasUninstallerPresent then
+  begin
+    DeleteFile(ExpandConstant('{app}\unins000.exe'));
+    DeleteFile(ExpandConstant('{app}\unins000.dat'));
+    DeleteFile(ExpandConstant('{app}\unins000.msg'));
+  end;
+  if not WasUninstallKeyPresent then
+  begin
+    if RegKeyExists(HKCU, UninstallKey) then
+      RegDeleteKeyIncludingSubkeys(HKCU, UninstallKey);
+    if RegKeyExists(HKLM, UninstallKey) then
+      RegDeleteKeyIncludingSubkeys(HKLM, UninstallKey);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    { Remember whether this folder was a real installation. A portable/ZIP
+      copy has neither the uninstaller nor the uninstall registry key. }
+    WasUninstallerPresent := FileExists(ExpandConstant('{app}\unins000.exe'));
+    WasUninstallKeyPresent :=
+      RegKeyExists(HKCU, UninstallKey) or RegKeyExists(HKLM, UninstallKey);
+  end;
+
+  if CurStep = ssPostInstall then
+  begin
+    if IsUpdating() then
+    begin
+      { Marker read by finalize_auto_update_on_quit. In the real update flow
+        the updater has already created updates\; ForceDirectories keeps a
+        direct/manual run working too. }
+      ForceDirectories(ExpandConstant('{app}\updates'));
+      SaveStringToFile(
+        ExpandConstant('{app}\updates\versions.txt'),
+        '{#ZedVersion}' + #13#10,
+        True);
+      CleanupPortableUpdateArtifacts();
+    end;
+  end;
+
+  if (CurStep = ssDone) and IsUpdating() then
+    CleanupPortableUpdateArtifacts();
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;

@@ -4,7 +4,7 @@
 
 用 GitHub Actions 自动编译的**简体中文 Zed 编辑器**，跟随官方版本自动构建。同一份官方源码 + 汉化，按平台出两种形态：
 
-- **Windows（便携版）**：开箱即简体中文，所有数据都保存在程序目录的 `data` 文件夹内；每次发布提供**单文件 exe**、**ZIP 包**和**安装包**。
+- **Windows（便携版）**：开箱即简体中文，所有数据都保存在程序目录的 `data` 文件夹内；每次发布提供**单文件 exe**、**ZIP 包**和**安装包**，三种形态都支持指向本仓库 Releases 的应用内更新。
 - **macOS（Apple Silicon）**：标准的 `Zed.app` / DMG，同样预置中文、关闭遥测，但**不含便携化补丁**（配置和数据都在系统默认位置）；应用内更新指向本仓库 Releases，更新后仍是汉化版。
 
 > 社区非官方构建，与 Zed Industries 无关。基于 GPL-3.0 协议的 Zed 官方源码与 [zed-i18n](https://github.com/LI-NA/zed-i18n) 汉化项目。
@@ -16,7 +16,7 @@
 | 文件 | 说明 |
 | --- | --- |
 | `Zed-zhCN-<版本>-portable-x64.exe` | Windows 单文件版，下载后直接双击运行 |
-| `Zed-zhCN-<版本>-portable-x64.zip` | Windows ZIP 版，解压后双击 `zed.exe`，自带预置中文配置 |
+| `Zed-zhCN-<版本>-portable-x64.zip` | Windows ZIP 版，解压后双击 `zed.exe`，首次启动自动生成预置中文配置 |
 | `Zed-zhCN-<版本>-setup-x64.exe` | Windows 安装版，向导安装到用户目录（无需管理员权限），自动创建开始菜单快捷方式，带卸载程序 |
 | `Zed-zhCN-<版本>-macos-arm64.dmg` | macOS Apple Silicon 版，打开后把 Zed 拖进"应用程序" |
 | `*.sha256` | 校验和 |
@@ -30,8 +30,10 @@
 - **开箱中文，可切英文**：界面默认简体中文（`ui_locale: zh-CN`），在设置中搜索"显示语言 / Display Language"可切换为 English 或跟随系统；内置语言包只有中文和英文两种。
 - **真正的便携**：首次启动自动在 `zed.exe` 所在目录创建 `data` 文件夹，配置、扩展、数据库、日志全部保存在内。删除 `data` 即完全重置，拷贝整个文件夹即可迁移到其他电脑。
 - **两种用法**：单文件 exe / ZIP 版解压即用；也可以下载 `setup-x64.exe` 走传统安装流程——默认装到 `%LOCALAPPDATA%\Programs\Zed-zhCN`（用户目录，始终可写、无需管理员权限），创建开始菜单和可选桌面快捷方式，带卸载程序。安装版的数据同样保存在安装目录的 `data\`，卸载时会询问是否删除该文件夹。
-- **升级**：下载新版本覆盖 `zed.exe` 即可，`data` 文件夹不受影响；安装版直接运行新版 setup 覆盖安装，配置保留。
-- **只读目录回退**：若把 `zed.exe` 放进不可写的目录（如 `Program Files`），会自动回退到系统默认数据目录（`%LOCALAPPDATA%\Zed`）。
+- **升级**：应用会定期检查本仓库的新版本并提示，确认后在应用内下载安装——单文件、ZIP、安装版都会**原地更新所在目录的 `zed.exe`**，`data` 文件夹不受影响；也可以手动从 Releases 下载新版本覆盖 `zed.exe`。安装版也仍然可以直接运行新版 setup 覆盖安装，配置保留。
+- **应用内更新**：更新包是本仓库 Release 里的 `setup-x64.exe`，但以 silent update 模式装回**当前 exe 所在目录**（单文件/ZIP 版也一样），新二进制先暂存在 `install\`，Zed 退出后由官方 `auto_update_helper` 完成替换（首次更新会在程序目录生成 `tools\auto_update_helper.exe`），所以更新时不用担心 exe 被占用。更新检查只认本仓库的 `manifest.json`，不会回落到官方英文版。可在设置里关闭。
+- **老版本配置**：更早的版本预置的是 `auto_update: false`，`settings.json` 已存在时不会被改写——请第一次手动升级后在设置里打开"自动更新"（或删掉 `data\config\settings.json` 让它重新生成），之后的版本即可应用内更新。
+- **只读目录回退**：若把 `zed.exe` 放进不可写的目录（如 `Program Files`），会自动回退到系统默认数据目录（`%LOCALAPPDATA%\Zed`），应用内更新也会因目录不可写而失败。
 - **SmartScreen**：exe 未签名，首次运行如遇蓝色提示，点"更多信息"→"仍要运行"。
 
 ### macOS（Apple Silicon）
@@ -76,7 +78,7 @@ zed-zhcn-portable(本仓库)            checkout 官方源码 → zed-i18n 生�
 
 ### 首次启动预置配置与便携化补丁（`scripts/apply_portable_patch.py`）
 
-两个平台都靠这个脚本预置首次启动配置——Windows 用 `seed/settings-official.json`（默认简体中文、关闭自动更新、关闭遥测），macOS 用 `seed/settings-official-macos.json`（默认简体中文、保持应用内更新、关闭遥测）。它是一个**基于锚点的纯插入式补丁**（不是 unified diff，不怕上游无关改动），往 `crates/zed/src/main.rs` 里插入一小段代码，有两种模式。
+两个平台都靠这个脚本预置首次启动配置——Windows 用 `seed/settings-official.json`（默认简体中文、开启应用内更新、关闭遥测），macOS 用 `seed/settings-official-macos.json`（默认简体中文、开启应用内更新、关闭遥测）。它是一个**基于锚点的纯插入式补丁**（不是 unified diff，不怕上游无关改动），往 `crates/zed/src/main.rs` 里插入一小段代码，有两种模式。
 
 **默认模式（Windows，便携化）**。Zed 官方源码目前**不支持**用环境变量重定向数据目录（社区的[便携模式提案](https://github.com/zed-industries/zed/discussions/21103)尚未落地），只提供编程接口 `paths::set_custom_data_dir()`。因此这个模式在 `init_paths()` 之前插入约 30 行：
 
@@ -101,19 +103,22 @@ macOS 版**不打便携化补丁**，就是用 Zed 官方的打包脚本 `script
 
 之所以直接复用 zed-i18n 的函数、而不是把正则抄进本仓库：补丁与它 `config/project.toml` 锁定的官方 commit 是配套测试过的，i18n tag 能发布就说明补丁一定能应用；上游脚本变动时会硬失败。
 
-macOS 版的应用内更新指向**本仓库**的 Releases，机制来自 zed-i18n 发版所用的 distribution 补丁层（它自己的 DMG 就是这样更新的）：构建时给 `auto_update` crate 打上补丁，并把更新清单地址（`releases/latest/download/manifest.json`）在编译期烘焙进二进制。`distribution.toml` 里应用标识与上游 Zed 完全一致（补丁把"同名替换"当作显式 no-op），只有发布者链接和更新源指向本仓库——所以应用名、Bundle ID、配置路径都不变，应用内更新可以干净地 rsync 覆盖已有安装。附带效果：帮助菜单多一项 `Zed-zhcn` 链接，"关于"窗口显示 `Build: zed-zhcn · vX.Y.Z`。详见下文"应用内更新"。
+两个平台的应用内更新都指向**本仓库**的 Releases，机制来自 zed-i18n 发版所用的 distribution 补丁层：构建时给 `auto_update` crate 打上补丁，并把更新清单地址（`releases/latest/download/manifest.json`）在编译期烘焙进二进制。`distribution.toml` 里应用标识与上游 Zed 完全一致（补丁把"同名替换"当作显式 no-op），只有发布者链接和更新源指向本仓库——所以应用名、Bundle ID、配置路径都不变。附带效果：帮助菜单多一项 `Zed-zhcn` 链接，"关于"窗口显示 `Build: zed-zhcn · vX.Y.Z`。详见下文"应用内更新"。
+
+Windows 与 macOS 共用同一份 manifest：macOS 资产是 DMG，Windows 资产是 `setup-x64.exe`。Windows 更新时，`installer/zed-zhcn.iss` 以 `/update=true` 模式把新 exe 暂存到 `<app>\install\zed.exe`（不碰正在运行的 exe 和 `data\`），并写入 `updates\versions.txt`；Zed 退出后，官方 `auto_update_helper`（`scripts/apply_windows_update_patch.py` 已把它的换壳清单裁剪成本发行版的实际文件）完成替换与清理。更新器会把 `/DIR=<当前 exe 目录>` 传给安装包，所以单文件、ZIP、安装版都是原地更新。
 
 打包完成后有一道冒烟：运行编译出的二进制（`--printenv`）、挂载 DMG 校验签名、Bundle ID 与架构，并确认预置配置和更新清单地址确实编进了二进制（两者都是以字符串字面量原样编译的运行时数据）。语言包是否打进去**没有**在二进制里做硬校验——zed 的工作区给 `rust-embed` 开了 `compression` 特性，语言包在编译期被 DEFLATE 成字节字面量，二进制里没有明文可查；汉化是否生效由前面的语言包生成与注入步骤保证，这两步出错会直接让构建失败。
 
-### 应用内更新（macOS）
+### 应用内更新
 
 与官方更新器的差别只在更新源：
 
-- 清单由本仓库的发版工作流生成（`scripts/make_update_manifest.py`，随 Release 上传为 `manifest.json` 资产），`app` 资产只有本仓库的 DMG。资产不匹配时更新检查只会报错，**不会回落到官方 zed.dev 下载英文版**；
+- 清单由发版作业统一生成（`scripts/make_update_manifest.py`，随 Release 上传为 `manifest.json` 资产），同时包含 macOS 的 DMG 和 Windows 的 setup.exe；更新器按 `platform` / `arch` 选择自己的资产。资产不匹配时更新检查只会报错，**不会回落到官方 zed.dev 下载英文版**；
+- **macOS**：下载本仓库的 DMG，替换 `/Applications/Zed.app`，要求该路径可写（用户自装的应用即满足），与官方版相同；
+- **Windows**：下载本仓库的 `setup-x64.exe`，以 silent update 模式装回当前 exe 所在目录；新 exe 先暂存在 `install\`，Zed 退出后由 `auto_update_helper` 完成替换，`data\` 不受影响。单文件、ZIP、安装版行为一致；
 - `zed-remote-server`（SSH 远程开发服务端，语言无关）仍按版本号从官方服务器下载，与本地的 zed 版本配对；
 - 版本比较是纯 semver（zed 版本号 + 固定的 revision 0），本仓库每个官方版本只发一次包，不会重复提示；
-- 更新安装要求 `/Applications/Zed.app` 可写（用户自装的应用即满足），与官方版相同；
-- `v1.30.2` 之前的旧构建更新器被禁用、收不到提示——请手动下载最后一次，之后的版本即可应用内更新。
+- 已有 `settings.json` 不会被改写。`v1.30.2` 之前（以及任何 `auto_update: false` 配置）的 Windows 版本收不到提示：请手动升级到带更新器的版本，并在设置里打开"自动更新"，之后的版本即可应用内更新；macOS 旧构建同理，手动更新一次后即可应用内更新。
 
 ### 编译配置
 
@@ -147,7 +152,7 @@ resolve ─┬─> build-windows ─┐
 - **build-windows / build-macos**：并行。各自 checkout 官方源码 → 裁剪语言列表 → 生成中文语言包并注入语言设置；Windows 再打便携补丁后 `cargo build`，macOS 依次打"更新指向本仓库"补丁和预置配置补丁（不做便携化），然后跑官方 `bundle-mac`；
 - **release**：两个平台都结束后统一发布到本仓库 Releases（干净 tag 如 `v1.27.0`），Release 说明按实际产出的文件生成。**Windows 产物是发版前提**：macOS 成功则一并发布，失败不影响 Windows 发版；
 - **record**：发版成功、且**两个平台的构建都成功**才回写 `latest_build.txt`。macOS 失败时不回写，失败自动重跑看门狗会先自动重试（最多 3 次尝试）；仍未成功则下一次定时检查重新构建，直到该版本的 DMG 补齐；
-- macOS 的 Release 里还会生成一份 `manifest.json`（最新版本号 + DMG 地址）——已安装的 macOS 版通过它做应用内更新（见"应用内更新"）；
+- 发版作业按实际拿到的产物生成一份 `manifest.json`（最新版本号 + macOS DMG 与 Windows setup.exe 地址）——两个平台的应用内更新都通过它检查与下载（见"应用内更新"）；
 - 版本比较是语义化的（`[version]` 比较），zed-i18n 落后于本仓库已发布版本时会正确跳过，不会"降级"覆盖。
 
 ### 失败自动重跑
@@ -194,6 +199,10 @@ resolve ─┬─> build-windows ─┐
 
 **安装包构建失败**：runner 镜像变动导致找不到 `ISCC.exe`，或 Inno Setup 版本升级后 `installer/zed-zhcn.iss` 语法不兼容，CI 会在 "Build setup installer" 一步报错。处理方式：调整 `installer/build-installer.ps1` 里的 ISCC 搜索路径，或按报错修改 `.iss`；不影响 exe / ZIP 产物（它们在前面的步骤已经生成）。
 
+**Windows 自动更新补丁失败**："Patch Windows auto-update plumbing" 报 `expected ... not found`：上游改了 `auto_update_helper` 的换壳清单或 `install_release_windows`。对照报错更新 `scripts/apply_windows_update_patch.py` 的锚点；helper 的 JOBS 必须与本发行版实际安装的文件一致（当前只有根目录的 `zed.exe` + `install\zed.exe`）。
+
+**Windows 安装包 update 模式测试失败**："Test installer update mode" 会检查 `install\zed.exe`、`tools\auto_update_helper.exe`、`updates\versions.txt`，确认正在运行的 exe 和 `data\` 没被动过，并实际运行 helper 完成换壳。先看安装日志和 `tools\auto_update_helper.log`；这一步失败会阻止发版，避免把坏掉的更新器发出去。
+
 **macOS 构建失败**：先看日志停在哪一步。macOS 失败不影响 Windows 发版，修好后等下一次定时自动重试，或手动 `force_build`。
 
 - "Check macOS toolchain" 报 `DEVELOPER_DIR` 不存在：runner 镜像里的 Xcode 版本变了。到 [actions/runner-images](https://github.com/actions/runner-images) 查 `macos-15` 当前自带的 Xcode 26+ 路径，更新 `build-macos` 作业的 `DEVELOPER_DIR`；
@@ -221,17 +230,27 @@ cd zed-i18n
 python "$Portable\scripts\limit_i18n_locales.py" config\locales.toml --keep en-US,zh-CN
 uv run zed-i18n generate-runtime-bundles --zed-root .cache\zed\v1.27.0
 uv run zed-i18n apply-universal --zed-root .cache\zed\v1.27.0
+# 应用内更新指向本仓库 Releases(CI 同款;必须在 apply-universal 之后)
+uv run python "$Portable\scripts\apply_distribution_patches.py" `
+  --zed-root ".cache\zed\v1.27.0" --config "$Portable\distribution.toml"
+# 按本发行版裁剪 helper 换壳清单,并让更新器把 /DIR 传给安装包
+python "$Portable\scripts\apply_windows_update_patch.py" ".cache\zed\v1.27.0"
 cd .cache\zed\v1.27.0
 python "$Portable\scripts\apply_portable_patch.py" . --seed-settings "$Portable\seed\settings-official.json"
 Set-Content crates\zed\RELEASE_CHANNEL 'stable' -NoNewline
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
-cargo --config .cargo\bundle-config.toml build --release -p zed
-# 产物:target\release\zed.exe
+$env:ZED_I18N_UPDATE_MANIFEST_URL = 'https://github.com/Kitsune2077/zed-zhcn-portable/releases/latest/download/manifest.json'
+$env:ZED_I18N_RELEASE_TAG = 'v1.27.0'
+$env:ZED_I18N_REVISION = '0'
+cargo --config .cargo\bundle-config.toml build --release -p zed -p auto_update_helper
+# 产物:target\release\zed.exe、target\release\auto-update-helper.exe
 
 # 可选:打 setup 安装包(需要 Inno Setup 6,ISCC.exe 在 PATH 或默认安装目录)
 powershell -File "$Portable\installer\build-installer.ps1" `
   -ZedRoot . -Version 1.27.0 `
-  -SeedSettings "$Portable\seed\settings-official.json" -DistDir "$Portable\dist"
+  -SeedSettings "$Portable\seed\settings-official.json" `
+  -AutoUpdateHelper ".\target\release\auto-update-helper.exe" `
+  -DistDir "$Portable\dist"
 ```
 
 要求：Windows 10+、VS 2022 C++ 构建工具、启用开发者模式和长路径、Rust（经 rustup）、[uv](https://docs.astral.sh/uv/)、Python 3.12+。全量编译约 1~3 小时（取决于 CPU），磁盘需要 30GB+。
@@ -252,7 +271,7 @@ uv run python "$Portable/scripts/limit_i18n_locales.py" config/locales.toml --ke
 uv run zed-i18n generate-runtime-bundles --zed-root .cache/zed/v1.30.2
 uv run zed-i18n apply-universal --zed-root .cache/zed/v1.30.2
 # 应用内更新指向本仓库 Releases(CI 同款)
-uv run python -c "from pathlib import Path; from tools.zed_i18n.ci_release import apply_distribution_patches, load_distribution_config; apply_distribution_patches(Path('.cache/zed/v1.30.2').resolve(), load_distribution_config('$Portable/distribution.toml'))"
+uv run python "$Portable/scripts/apply_distribution_patches.py" --zed-root .cache/zed/v1.30.2 --config "$Portable/distribution.toml"
 # 预置配置(默认中文 / 开启应用内更新 / 关闭遥测),不做便携化
 uv run python "$Portable/scripts/apply_portable_patch.py" .cache/zed/v1.30.2 --seed-settings "$Portable/seed/settings-official-macos.json" --seed-only
 # 可选:去掉 remote_server 编译(CI 同款;本机不怕慢可以跳过)
@@ -274,13 +293,13 @@ ZED_I18N_REVISION=0 \
 
 ## 已知限制
 
-- **Windows 自动更新已禁用**（补丁和预置配置双重保证）：Zed 官方自动更新会下载英文官方安装包，破坏便携性和汉化。升级请来本仓库 Releases。
-- **macOS 应用内更新只认本仓库的 Releases**：更新检查失败（如网络不通）只会报错，不会回落到官方英文版；远程开发所需的 `zed-remote-server` 仍按版本号从官方服务器下载（语言无关，与本地版本配对）。应用内更新要求 `/Applications/Zed.app` 可写，与官方版相同。
+- **两个平台的应用内更新都只认本仓库的 Releases**：更新检查失败（如网络不通）只会报错，不会回落到官方英文版；远程开发所需的 `zed-remote-server` 仍按版本号从官方服务器下载（语言无关，与本地版本配对）。macOS 要求 `/Applications/Zed.app` 可写；Windows 要求 exe 所在目录可写（单文件/ZIP/安装版都是原地更新），只读目录会导致更新失败。
+- **Windows 更新时 exe 会在退出后替换**：更新包先把新 exe 放进 `install\`，Zed 退出后由 helper 完成替换并清理；如果 helper 因权限/杀毒软件失败，下次启动仍是旧版本，可重新检查更新或手动覆盖。
 - **语言选项固定为三项**：跟随系统 / English / 简体中文，内置语言包只有中文和英文两种。ZH_CN fallback 构建是中文单语（只能通过 `ui_language` 在中文/英文间切换，无设置界面选项）。
 - **翻译为 AI 生成**（zed-i18n 项目），可能存在误译；zed-ZH_CN fork 构建为社区维护的翻译。
 - **产物均未签名**：Windows exe 会触发 SmartScreen；macOS app 只有 adhoc 签名，首次打开需右键"打开"或解除隔离属性，通用链接（universal links）等依赖签名的特性不可用。介意者可自行签名。
 - 官方 Windows 安装包额外带的 `conpty.dll`/`OpenConsole.exe` 等伴生文件未包含（参考项目 zed-windows-stable 长期单文件分发未报告集成终端问题）；若你遇到终端异常，请提 issue，可在 ZIP 版中补上这些 DLL。
-- **预置配置只对全新安装生效**：两个平台都只在"还没有配置文件"时预置默认中文和关闭遥测（Windows 另外禁用自动更新；macOS 保持更新开启，走本仓库的清单）。已有配置（老用户升级，或 macOS 上从官方版迁移过来）不会被改写，界面语言和遥测沿用现有设置；需要的话在设置里手动调整。
+- **预置配置只对全新安装生效**：两个平台都只在"还没有配置文件"时预置默认中文、开启应用内更新和关闭遥测。已有配置（老用户升级，或从官方版迁移过来）不会被改写，界面语言、遥测和 `auto_update` 沿用现有设置；需要的话在设置里手动调整。
 - macOS 只提供 Apple Silicon（arm64）版本，没有 Intel 版。
 
 ## 致谢
